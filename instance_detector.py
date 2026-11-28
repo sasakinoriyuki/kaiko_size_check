@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from ai_measurement import content_view
-from instance_geometry import merge_views,measure_proposals,intersection
+from instance_geometry import merge_views, measure_proposals, intersection, counting_evidence
 from instance_counting import assign_instance_ids
 from visible_measurement import estimate_visible_segments,visible_segment_count
 from body_dimensions import populate_body_widths,WIDTH_METHOD
@@ -166,17 +166,30 @@ class LocalInstanceSegmenter:
                                'box':(left,top,right,bottom),'source':'whole'})
             return result
 
-    def recheck_thin_bodies(self,view,proposals,probability):
+    def recheck_thin_bodies(self,view,proposals,probability,*,detailed=False):
         """Two matching contrast views may support a count; full length stays held.
 
         The original texture probabilities veto both views. Crops never move
         source coordinates, and additional objects in a crop are not accepted.
         """
-        extras=[];calls=0;seeds=thin_recheck_seeds(proposals)
+        accepted = [p for p in proposals if counting_evidence(p)] if detailed else []
+        pool = [p for p in proposals if not counting_evidence(p)] if detailed else proposals
+        extras = []
+        calls = 0
+        seeds = thin_recheck_seeds(pool, limit=6 if detailed else 2)
+
+        def shares_body(candidate, other):
+            common = intersection(candidate, other)
+            return common > .35 * min(np.count_nonzero(candidate['mask']),
+                                      np.count_nonzero(other['mask']))
         height,width=view.shape[:2]
         for seed in seeds:
             sx,sy=seed['offset'];sh,sw=seed['mask'].shape
-            if sx<3 or sy<3 or sx+sw>width-3 or sy+sh>height-3:continue
+            if detailed:
+                if any(shares_body(seed, p) for p in accepted + extras):
+                    continue
+            elif sx < 3 or sy < 3 or sx + sw > width - 3 or sy + sh > height - 3:
+                continue
             side=384;cw,ch=min(side,width),min(side,height)
             left=int(np.clip(sx+sw/2-cw/2+cw/16,0,width-cw))
             top=int(np.clip(sy+sh/2-ch/2-ch/16,0,height-ch))
@@ -188,8 +201,17 @@ class LocalInstanceSegmenter:
                 calls+=1;matches=[]
                 for p in self.predict(search,960,.6):
                     x0,y0,x1,y1=p['box']
-                    if x0<2 or y0<2 or x1>cw-2 or y1>ch-2:continue
+                    if detailed:
+                        # Reject artificial crop cuts while preserving real view edges.
+                        if ((x0 < 2 and left > 0) or (y0 < 2 and top > 0)
+                                or (x1 > cw - 2 and left + cw < width)
+                                or (y1 > ch - 2 and top + ch < height)):
+                            continue
+                    elif x0 < 2 or y0 < 2 or x1 > cw - 2 or y1 > ch - 2:
+                        continue
                     p={**p,'offset':(p['offset'][0]+left,p['offset'][1]+top)}
+                    if detailed and any(shares_body(p, other) for other in accepted + extras):
+                        continue
                     common=intersection(seed,p)
                     area=int(np.count_nonzero(p['mask']));seed_area=int(np.count_nonzero(seed['mask']))
                     if common/max(1,seed_area)<.7 or common/max(1,area+seed_area-common)<.65:continue
@@ -268,8 +290,8 @@ class LocalInstanceSegmenter:
         filtered=merge_views(proposals,view.shape)
         candidates=measure_proposals(filtered,view.shape,merged=True)
         recheck={'thin_recheck_seeds':0,'thin_recheck_views':0,'thin_recheck_matches':0}
-        if small and not any(c.counted for c in candidates):
-            extras,recheck=self.recheck_thin_bodies(view,filtered,probability)
+        if small and (detailed or not any(c.counted for c in candidates)):
+            extras,recheck=self.recheck_thin_bodies(view,filtered,probability,detailed=detailed)
             views+=recheck['thin_recheck_views']
             if extras:
                 filtered=merge_views(proposals+extras,view.shape)

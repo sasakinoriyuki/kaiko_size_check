@@ -112,6 +112,55 @@ class InstanceTests(unittest.TestCase):
         engine.predict=predict
         self.assertEqual(engine.recheck_thin_bodies(view,[seed],prob*0)[0],[])
 
+    def test_fine_search_rechecks_missed_edge_body_even_when_one_is_counted(self):
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        engine.device = 'test'
+        engine.texture_model = object()
+        frame = np.full((360, 380, 3), 120, np.uint8)
+        centre = np.zeros((30, 150), np.uint8)
+        cv2.line(centre, (12, 15), (138, 15), 1, 14)
+        edge = np.zeros((96, 22), np.uint8)
+        cv2.line(edge, (3, 8), (3, 86), 1, 10)
+        detected = {'mask': centre, 'offset': (165, 80),
+                    'box': (165, 80, 315, 110), 'score': .92}
+        uncertain = {'mask': edge, 'offset': (0, 170),
+                     'box': (0, 170, 22, 266), 'score': .55}
+
+        def predict(view, size=960, confidence=.35):
+            if confidence == .35:
+                return [dict(detected), dict(uncertain)]
+            if confidence == .6:
+                return [dict(uncertain, score=.85)]
+            return []
+
+        engine.predict = predict
+        with patch('silkworm_scratch.predict', return_value=np.ones(frame.shape[:2], np.float32)):
+            standard, _ = engine.analyze(frame, Settings())
+            self.assertEqual(engine.last_info['estimated_count'], 1)
+            self.assertEqual(engine.last_info['thin_recheck_views'], 0)
+            standard_length = next(candidate.length_px for candidate in standard if candidate.counted)
+            fine, _ = engine.analyze(frame, Settings(ai_search='fine'))
+        self.assertEqual(engine.last_info['estimated_count'], 2)
+        self.assertEqual(engine.last_info['thin_recheck_views'], 2)
+        self.assertEqual(engine.last_info['thin_recheck_matches'], 1)
+        self.assertEqual(next(c.length_px for c in fine if c.count_reason == 'detector_consensus'),
+                         standard_length)
+        recovered = next(c for c in fine if c.count_reason == 'detector_recheck')
+        self.assertEqual(recovered.contour[:, :, 0].min(), 0)
+        self.assertIsNone(recovered.length_px)
+
+    def test_fine_recheck_does_not_recount_an_overlapping_existing_body(self):
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        frame = np.full((360, 380, 3), 120, np.uint8)
+        mask = np.ones((90, 12), np.uint8)
+        accepted = {'mask': mask, 'offset': (40, 80), 'score': .92, 'whole_score': .92}
+        duplicate = {'mask': mask, 'offset': (43, 83), 'score': .55, 'whole_score': .55}
+        engine.predict = lambda *args: self.fail('rechecked a duplicate of a counted body')
+        extras, info = engine.recheck_thin_bodies(frame, [accepted, duplicate],
+                                                  np.ones(frame.shape[:2]), detailed=True)
+        self.assertEqual(extras, [])
+        self.assertEqual(info['thin_recheck_views'], 0)
+
     def test_worker_routes_instance_model_and_returns_provenance(self):
         class Engine:
             metadata={'model_version':'test-instance','inference_threshold':.35,
