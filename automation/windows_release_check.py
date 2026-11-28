@@ -1,12 +1,13 @@
 """Run the existing signed BAT on a free, disposable Windows CI runner.
 
-No user photos, measurements, credentials or uploaded artifacts are used.
+No user photos, measurements or signing credentials are used.
 The school X: mapping and junction are created only on this disposable runner.
 """
 import argparse
 import ctypes
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -109,6 +110,17 @@ def run(channel):
         subprocess.run([str(interpreter),'-I','-X','utf8',str(SOURCE/'automation/runtime_gui_check.py'),
                         '--installed-root',str(root),'--expected-version',info['version'],'--rounds','3'],
                        cwd=root,env=env,check=True,timeout=240)
+        if os.environ.get('KAIKO_STAGE_V14') == '1':
+            from stage_fine_search_release import stage_candidate
+            output=Path(os.environ['RUNNER_TEMP'])/'kaiko-staged-updates'
+            for profile in ('school','parsonal'):
+                staged=base/(profile+' v14 candidate')
+                candidate=stage_candidate(SOURCE,output/profile,staged,profile)
+                shutil.copyfile(root/'_internal/models/silkworm_dsri.pt',
+                                staged/'_internal/models/silkworm_dsri.pt')
+                subprocess.run([str(interpreter),'-I','-X','utf8',str(SOURCE/'automation/runtime_gui_check.py'),
+                                '--installed-root',str(staged),'--expected-version',candidate['version'],'--rounds','1'],
+                               cwd=staged,env=env,check=True,timeout=180)
         report={'channel':channel,'release':info['version'],'signed_bat_fresh_and_repeat_start':True,
                 'same_runtime_reused':True,'old_data_preserved':True,'one_unchanged_bat':True,
                 'portable_storage':True,'school_fixed_python_executed':channel=='school',
