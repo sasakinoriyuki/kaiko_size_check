@@ -151,21 +151,35 @@ def polygon_crop(obj):
     return m,(x,y)
 
 
+def match_contours(predicted, confirmed, threshold=.5):
+    """Find one-to-one polygon matches, preferring more matches over higher total IoU."""
+    a = [polygon_crop(obj) for obj in predicted]
+    b = [polygon_crop(obj) for obj in confirmed]
+    iou = np.zeros((len(a), len(b)))
+    for i, (mask, (x, y)) in enumerate(a):
+        area = int(mask.sum())
+        for j, (other, (xx, yy)) in enumerate(b):
+            left, top = max(x, xx), max(y, yy)
+            right = min(x + mask.shape[1], xx + other.shape[1])
+            bottom = min(y + mask.shape[0], yy + other.shape[0])
+            if right <= left or bottom <= top:
+                continue
+            common = np.logical_and(
+                mask[top-y:bottom-y, left-x:right-x],
+                other[top-yy:bottom-yy, left-xx:right-xx],
+            ).sum()
+            iou[i, j] = common / max(1, area + int(other.sum()) - common)
+    if not iou.size:
+        return []
+    priority = (iou >= threshold) * (min(iou.shape) + 1) + iou
+    rows, cols = linear_sum_assignment(-priority)
+    return [(int(i), int(j), float(iou[i, j])) for i, j in zip(rows, cols)
+            if iou[i, j] >= threshold]
+
+
 def compare_annotations(record):
     truth=record.get('objects',[]);original=record.get('original_predictions',[])
-    a=[polygon_crop(p) for p in original];b=[polygon_crop(p) for p in truth]
-    iou=np.zeros((len(a),len(b)))
-    for i,(m,(x,y)) in enumerate(a):
-        for j,(n,(xx,yy)) in enumerate(b):
-            left,top=max(x,xx),max(y,yy);right,bottom=min(x+m.shape[1],xx+n.shape[1]),min(y+m.shape[0],yy+n.shape[0])
-            if right<=left or bottom<=top:continue
-            common=np.logical_and(m[top-y:bottom-y,left-x:right-x],n[top-yy:bottom-yy,left-xx:right-xx]).sum()
-            iou[i,j]=common/max(1,int(m.sum())+int(n.sum())-common)
-    pairs=[]
-    if iou.size:
-        weights=(iou>=.5)*(min(iou.shape)+1)+iou
-        rows,cols=linear_sum_assignment(-weights)
-        pairs=[(int(i),int(j)) for i,j in zip(rows,cols) if iou[i,j]>=.5]
+    pairs=match_contours(original,truth)
     old={o['id']:o for o in original};new={o['id']:o for o in truth}
     comparable=record.get('baseline_available',bool(original))
     return {'reviewed_objects':len(truth),'baseline_available':bool(comparable),
