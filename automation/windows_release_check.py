@@ -122,9 +122,10 @@ def run(channel):
             )
             subprocess.run([str(interpreter),'-I','-c',fixture,str(sample)],
                            cwd=root,env=env,check=True,timeout=30)
-            subprocess.run([str(interpreter),'-I','-X','utf8',str(SOURCE/'tools/detection_trace.py'),
-                            '--root',str(root),'--sample',str(sample)],
-                           cwd=root,env=env,check=True,timeout=120)
+            trace_bat=root/'kaiko_detection_trace.bat'
+            trace_bat.write_bytes((SOURCE/'tools'/trace_bat.name).read_bytes())
+            command=f'"{os.environ["COMSPEC"]}" /d /s /c ""{trace_bat}" "{sample}""'
+            subprocess.run(command,cwd=root,env={**env,'CI':'1'},check=True,timeout=120)
             result=json.loads((root/'data'/'detection_trace.json').read_text(encoding='utf-8'))
             assert result['release']==info['version']
             assert set(result['runs'])=={'standard','fine'}
