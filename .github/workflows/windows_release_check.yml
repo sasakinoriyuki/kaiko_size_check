@@ -34,6 +34,7 @@ jobs:
       - name: Fresh BAT, repeated start, installed GUI, ZIP round trips
         shell: pwsh
         env:
+          KAIKO_CHECK_DETECTION_TRACE: ${{ contains(github.event.head_commit.message, '[trace-check]') && '1' || '0' }}
           KAIKO_STAGE_V14: ${{ github.ref_name == 'parsonal' && contains(github.event.head_commit.message, '[stage-v14]') && '1' || '0' }}
         run: python automation/windows_release_check.py --channel $env:GITHUB_REF_NAME
       - name: Save verified unsigned release candidates

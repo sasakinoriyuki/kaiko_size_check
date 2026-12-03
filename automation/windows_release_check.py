@@ -110,6 +110,18 @@ def run(channel):
         subprocess.run([str(interpreter),'-I','-X','utf8',str(SOURCE/'automation/runtime_gui_check.py'),
                         '--installed-root',str(root),'--expected-version',info['version'],'--rounds','3'],
                        cwd=root,env=env,check=True,timeout=240)
+        if os.environ.get('KAIKO_CHECK_DETECTION_TRACE') == '1':
+            samples = sorted((root/'data'/'samples').glob('*.zip'))
+            assert samples, 'No synthetic sample ZIP from runtime check'
+            subprocess.run([str(interpreter),'-I','-X','utf8',str(SOURCE/'tools/detection_trace.py'),
+                            '--root',str(root),'--sample',str(samples[0])],
+                           cwd=root,env=env,check=True,timeout=120)
+            result=json.loads((root/'data'/'detection_trace.json').read_text(encoding='utf-8'))
+            assert result['release']==info['version']
+            assert set(result['runs'])=={'standard','fine'}
+            assert all({'before_filters','after_filters','final'} <= row.keys()
+                       for row in result['runs'].values())
+            print('Local detection tracing passed on an installed v13 synthetic ZIP.',flush=True)
         if os.environ.get('KAIKO_STAGE_V14') == '1':
             from stage_fine_search_release import stage_candidate
             output=Path(os.environ['RUNNER_TEMP'])/'kaiko-staged-updates'
