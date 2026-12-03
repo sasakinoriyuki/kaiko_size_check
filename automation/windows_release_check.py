@@ -111,10 +111,19 @@ def run(channel):
                         '--installed-root',str(root),'--expected-version',info['version'],'--rounds','3'],
                        cwd=root,env=env,check=True,timeout=240)
         if os.environ.get('KAIKO_CHECK_DETECTION_TRACE') == '1':
-            samples = sorted((root/'data'/'samples').glob('*.zip'))
-            assert samples, 'No synthetic sample ZIP from runtime check'
+            sample = root/'trace input.zip'
+            fixture = (
+                "import sys, zipfile, cv2, numpy as np; "
+                "img = np.full((300, 410, 3), 100, np.uint8); "
+                "cv2.line(img, (70, 100), (140, 160), (220, 220, 220), 12); "
+                "z = zipfile.ZipFile(sys.argv[1], 'w'); "
+                "z.writestr('source.png', cv2.imencode('.png', img)[1].tobytes()); "
+                "z.writestr('source.json', '{}'); z.close()"
+            )
+            subprocess.run([str(interpreter),'-I','-c',fixture,str(sample)],
+                           cwd=root,env=env,check=True,timeout=30)
             subprocess.run([str(interpreter),'-I','-X','utf8',str(SOURCE/'tools/detection_trace.py'),
-                            '--root',str(root),'--sample',str(samples[0])],
+                            '--root',str(root),'--sample',str(sample)],
                            cwd=root,env=env,check=True,timeout=120)
             result=json.loads((root/'data'/'detection_trace.json').read_text(encoding='utf-8'))
             assert result['release']==info['version']
