@@ -1,0 +1,34 @@
+name: Check tile review on Windows
+
+on:
+  push:
+    branches: [codex/windows-tile-review-20261210]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Kaiko ${{ matrix.channel }}
+    if: github.event.repository.private == false
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [parsonal, school]
+    env:
+      PYTHONUTF8: '1'
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      KAIKO_STAGE_V14: '1'
+      KAIKO_STAGE_PROFILE_ONLY: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Launch the signed BAT and check the staged candidate
+        run: python automation/windows_release_check.py --channel ${{ matrix.channel }}

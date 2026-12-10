@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from ai_measurement import content_view
-from instance_geometry import merge_views, measure_proposals, intersection, counting_evidence
+from instance_geometry import merge_views, measure_proposals, intersection, counting_evidence, contour_candidate
 from instance_counting import assign_instance_ids
 from visible_measurement import estimate_visible_segments,visible_segment_count
 from body_dimensions import populate_body_widths,WIDTH_METHOD
@@ -73,10 +73,76 @@ def neutral_boost(frame):
     return np.clip(a+neutral[:,:,None]*125,0,255).astype(np.uint8)
 
 
+def detector_input(frame, size):
+    height, width = frame.shape[:2]
+    scale = min(size / width, size / height)
+    resized_width = max(1, round(width * scale))
+    resized_height = max(1, round(height * scale))
+    x = (size - resized_width) // 2
+    y = (size - resized_height) // 2
+    image = np.full((size, size, 3), 114, np.uint8)
+    image[y:y + resized_height, x:x + resized_width] = cv2.resize(
+        frame, (resized_width, resized_height)
+    )
+    return image, scale, (x, y, x + resized_width, y + resized_height)
+
+
 def tile_positions(extent,size):
     if extent<=size:return [0]
     result=list(range(0,extent-size+1,max(1,int(size*.75))))
     if result[-1]!=extent-size:result.append(extent-size)
+    return result
+
+
+def review_clipped_tiles(view, clipped, existing, tile_size):
+    """Recover review outlines when multiple cut masks agree with a pale body."""
+    if len(clipped) < 2:
+        return []
+    light, _, yellow = cv2.split(cv2.cvtColor(view, cv2.COLOR_BGR2LAB))
+    saturation = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)[:, :, 1]
+    visible = (light > 75) & (light < 226) & (saturation < 100)
+    kernel_side = min(11, max(3, (tile_size // 40) | 1))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_side, kernel_side))
+    neutral = cv2.morphologyEx((visible & (yellow <= 132)).astype(np.uint8), cv2.MORPH_CLOSE, kernel)
+    stricter = cv2.morphologyEx((visible & (yellow <= 128)).astype(np.uint8), cv2.MORPH_CLOSE, kernel)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(neutral, connectivity=8)
+    height, width = view.shape[:2]
+    result = []
+    for label, (x, y, w, h, area) in enumerate(stats[1:], 1):
+        if (min(w, h) < 12 or max(w, h) < tile_size // 2 or not .30 <= area / (w * h) <= .85
+                or x <= 1 or y <= 1 or x + w >= width - 1 or y + h >= height - 1):
+            continue
+        mask = labels[y:y+h, x:x+w] == label
+        _, _, strict_stats, _ = cv2.connectedComponentsWithStats(
+            (stricter[y:y+h, x:x+w] & mask).astype(np.uint8), connectivity=8
+        )
+        if len(strict_stats) < 2 or strict_stats[1:, cv2.CC_STAT_AREA].max() < .65 * area:
+            continue
+        axes = np.linalg.eigvalsh(np.cov(np.nonzero(mask)))
+        if axes[-1] < 9 * max(1., axes[0]):
+            continue
+        region = {'mask': mask, 'offset': (x, y)}
+        if any(intersection(region, p) > .25 * min(area, np.count_nonzero(p['mask'])) for p in existing):
+            continue
+
+        origins = set()
+        coverage = np.zeros(mask.shape, dtype=bool)
+        score = 0.
+        for p in clipped:
+            if intersection(region, p) < .08 * area:
+                continue
+            px, py = p['offset']
+            ph, pw = p['mask'].shape
+            left, top = max(px, x), max(py, y)
+            right, bottom = min(px + pw, x + w), min(py + ph, y + h)
+            coverage[top-y:bottom-y, left-x:right-x] |= p['mask'][top-py:bottom-py, left-px:right-px] > 0
+            origins.add(p['tile_origin'])
+            score = max(score, p['score'])
+        if len(origins) < 2 or np.count_nonzero(coverage & mask) < .60 * area:
+            continue
+        candidate = contour_candidate(mask, (x, y), reason='tile_edge_review')
+        candidate.confidence = min(.59, score)
+        result.append(candidate)
     return result
 
 
@@ -134,10 +200,8 @@ class LocalInstanceSegmenter:
 
     def predict(self,frame,size=960,confidence=.35):
         import torch
-        h,w=frame.shape[:2];scale=min(size/w,size/h)
-        nw,nh=round(w*scale),round(h*scale);dx,dy=(size-nw)//2,(size-nh)//2
-        image=np.full((size,size,3),114,np.uint8)
-        image[dy:dy+nh,dx:dx+nw]=cv2.resize(frame,(nw,nh))
+        h,w=frame.shape[:2]
+        image,scale,(dx,dy,right_edge,bottom_edge)=detector_input(frame,size)
         tensor=torch.from_numpy(image[:,:,::-1].copy().transpose(2,0,1)[None]).to(self.device).float()/255
         with torch.inference_mode():
             output=self.model(tensor)
@@ -158,7 +222,7 @@ class LocalInstanceSegmenter:
                 if right<=left or bottom<=top:continue
                 coefficients=prediction[int(selected[i]),4+nc:]
                 logits=(coefficients@proto.reshape(proto.shape[0],-1)).reshape(proto.shape[1:]).cpu().numpy()
-                logits=cv2.resize(logits,(size,size))[dy:dy+nh,dx:dx+nw]
+                logits=cv2.resize(logits,(size,size))[dy:bottom_edge,dx:right_edge]
                 native=cv2.resize(logits,(w,h))
                 mask=(native[top:bottom,left:right]>0).astype(np.uint8)
                 if mask.sum()<10:continue
@@ -243,6 +307,7 @@ class LocalInstanceSegmenter:
                         'visible_segment_count':0,
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
                         'thin_recheck_seeds':0,'thin_recheck_views':0,'thin_recheck_matches':0,
+                        'tile_edge_review_regions':0,
                         **assign_instance_ids([])}
         view,offset=content_view(frame,effective)
         if view is None:return [],self.device
@@ -251,6 +316,7 @@ class LocalInstanceSegmenter:
         small=len(proposals)<8 or (sizes and np.median(sizes)<150)
         detailed=getattr(settings,'ai_search','standard')=='fine'
         views=1
+        clipped=[]
         if small or detailed or max(view.shape[:2])>1152:
             side=(384 if detailed else 512) if small else (896 if detailed else 1152)
             search=neutral_boost(view) if small else view
@@ -266,7 +332,11 @@ class LocalInstanceSegmenter:
                         h,w=patch.shape[:2]
                         if ((left<2 and x>0) or (top<2 and y>0)
                             or (right>w-2 and x+w<view.shape[1])
-                            or (bottom>h-2 and y+h<view.shape[0])):continue
+                            or (bottom>h-2 and y+h<view.shape[0])):
+                            if small:
+                                clipped.append({**p,'offset':(p['offset'][0]+x,p['offset'][1]+y),
+                                                'tile_origin':(x,y)})
+                            continue
                         if small:
                             sat=cv2.cvtColor(original[top:bottom,left:right],cv2.COLOR_BGR2HSV)[:,:,1]
                             if (sat[p['mask']>0]<110).mean()<.65:continue
@@ -298,6 +368,8 @@ class LocalInstanceSegmenter:
                 candidates=measure_proposals(filtered,view.shape,merged=True)
         estimate_visible_segments(filtered,candidates)
         populate_body_widths(candidates,view.shape)
+        edge_reviews = review_clipped_tiles(view, clipped, filtered, side) if clipped else []
+        candidates.extend(edge_reviews)
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
             if c.path is not None:c.path=c.path+np.asarray(offset)
@@ -310,6 +382,7 @@ class LocalInstanceSegmenter:
                         'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85},
                         'visible_segment_count':visible_segment_count(candidates),
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
+                        'tile_edge_review_regions':len(edge_reviews),
                         **recheck,
                         **counts}
         return candidates,self.device

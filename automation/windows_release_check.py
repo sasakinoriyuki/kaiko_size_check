@@ -135,11 +135,25 @@ def run(channel):
         if os.environ.get('KAIKO_STAGE_V14') == '1':
             from stage_fine_search_release import stage_candidate
             output=Path(os.environ['RUNNER_TEMP'])/'kaiko-staged-updates'
-            for profile in ('school','parsonal'):
+            profile_only = os.environ.get('KAIKO_STAGE_PROFILE_ONLY') == '1'
+            for profile in ((channel,) if profile_only else ('school','parsonal')):
                 staged=base/(profile+' v14 candidate')
                 candidate=stage_candidate(SOURCE,output/profile,staged,profile)
                 shutil.copyfile(root/'_internal/models/silkworm_dsri.pt',
                                 staged/'_internal/models/silkworm_dsri.pt')
+                if profile_only:
+                    # Import the app from the extracted package and the fixture from source.
+                    fixture_code = (
+                        "import sys, unittest; sys.path[:0] = sys.argv[1:3];"
+                        "suite = unittest.defaultTestLoader.loadTestsFromName("
+                        "'test_instance_detector.InstanceTests."
+                        "test_clipped_tiles_add_one_review_outline_without_counting_or_measuring');"
+                        "result = unittest.TextTestRunner(verbosity=2).run(suite);"
+                        "raise SystemExit(not result.wasSuccessful() or result.testsRun != 1)"
+                    )
+                    subprocess.run([str(interpreter),'-I','-X','utf8','-c',fixture_code,
+                                    str(staged/'_internal'),str(SOURCE)],
+                                   cwd=staged,env=env,check=True,timeout=90)
                 subprocess.run([str(interpreter),'-I','-X','utf8',str(SOURCE/'automation/runtime_gui_check.py'),
                                 '--installed-root',str(staged),'--expected-version',candidate['version'],'--rounds','1'],
                                cwd=staged,env=env,check=True,timeout=180)

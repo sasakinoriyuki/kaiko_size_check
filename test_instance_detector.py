@@ -8,7 +8,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 from ai_measurement import AIJob,AIWorker
-from instance_detector import ensure_instance_model,automatic_camera_roi,neutral_boost,LocalInstanceSegmenter,tile_positions,thin_recheck_seeds
+from instance_detector import ensure_instance_model,automatic_camera_roi,neutral_boost,LocalInstanceSegmenter,tile_positions,thin_recheck_seeds,review_clipped_tiles
 from instance_geometry import measure_proposals
 from measurement import Settings
 from test_app import headless_app,FakeValue,read_rows
@@ -160,6 +160,53 @@ class InstanceTests(unittest.TestCase):
                                                   np.ones(frame.shape[:2]), detailed=True)
         self.assertEqual(extras, [])
         self.assertEqual(info['thin_recheck_views'], 0)
+
+    def test_clipped_tiles_add_one_review_outline_without_counting_or_measuring(self):
+        frame = np.full((896, 512, 3), (85, 135, 162), np.uint8)
+        pale = np.zeros(frame.shape[:2], np.uint8)
+        cv2.ellipse(pale, (110, 490), (36, 197), 5, 0, 360, 1, -1)
+        cv2.circle(pale, (320, 445), 78, 1, -1)
+        frame[pale > 0] = (173, 165, 156)
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        engine.device = 'test'
+        engine.texture_model = object()
+        tiles = iter((0, 384))
+        clipped = []
+
+        def predict(view, size=960, confidence=.35):
+            if confidence != .25:
+                return []
+            y = next(tiles)
+            mask = pale[y:y + 512]
+            boxes, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            proposals = []
+            for contour in boxes:
+                x0, y0, width, height = cv2.boundingRect(contour)
+                part = mask[y0:y0 + height, x0:x0 + width].copy()
+                p = {'mask': part, 'offset': (x0, y0), 'box': (x0, y0, x0 + width, y0 + height),
+                     'score': .84, 'source': 'whole'}
+                proposals.append(p)
+                clipped.append({**p, 'offset': (x0, y0 + y), 'tile_origin': (0, y)})
+            return proposals
+
+        engine.predict = predict
+        with patch('silkworm_scratch.predict', return_value=np.zeros(frame.shape[:2], np.float32)):
+            result, _ = engine.analyze(frame, Settings())
+        self.assertEqual(engine.last_info['tile_edge_review_regions'], 1)
+        self.assertEqual(engine.last_info['estimated_count'], 0)
+        candidate, = result
+        self.assertEqual(candidate.reason, 'tile_edge_review')
+        self.assertLess(int(candidate.contour[:, :, 0].max()), 200)
+        self.assertFalse(candidate.counted)
+        self.assertIsNone(candidate.length_px)
+        self.assertIsNone(candidate.visible_length_px)
+        self.assertIsNone(candidate.width_px)
+
+        # The same tile cannot provide independent evidence for joining the shape.
+        repeated = [{**p, 'tile_origin': (0, 0)} for p in clipped]
+        self.assertEqual(review_clipped_tiles(frame, repeated, [], 512), [])
+        existing = {'mask': pale[:, :200], 'offset': (0, 0)}
+        self.assertEqual(review_clipped_tiles(frame, clipped, [existing], 512), [])
 
     def test_worker_routes_instance_model_and_returns_provenance(self):
         class Engine:
