@@ -295,6 +295,64 @@ class LocalInstanceSegmenter:
         return extras,{'thin_recheck_seeds':len(seeds),'thin_recheck_views':calls,
                        'thin_recheck_matches':len(extras)//2}
 
+    def recheck_tile_review(self, view, review, probability, existing):
+        """Ask the detector to confirm a recovered outline without estimating length."""
+        x, y, w, h = cv2.boundingRect(review.contour.astype(np.int32))
+        mask = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(mask, [review.contour.astype(np.int32) - [x, y]], 1)
+        if np.median(probability[y:y+h, x:x+w][mask > 0]) < .5:
+            return None, None, 0
+        seed = {'mask': mask, 'offset': (x, y)}
+        height, width = view.shape[:2]
+        margin_x, margin_y = round(.85 * w), round(.22 * h)
+        left, top = max(0, x - margin_x), max(0, y - margin_y)
+        right, bottom = min(width, x + w + margin_x), min(height, y + h + margin_y)
+        crop = view[top:bottom, left:right]
+        yellow = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)[:, :, 2].astype(np.float32)
+        strength = np.clip((140 - yellow) / 12, 0, 1)[:, :, None]
+        source = crop.astype(np.float32)
+        dimmed = np.rint(source * (.33 + .67 * strength)).astype(np.uint8)
+        muted = np.rint(100 + (source - 100) * strength).astype(np.uint8)
+        rotated = np.ascontiguousarray(np.rot90(muted, 3))
+        seed_area = np.count_nonzero(mask)
+        best = []
+        for calls, image in enumerate((dimmed, rotated), 1):
+            matches = []
+            for proposal in self.predict(image, 384, .60):
+                x0, y0, x1, y1 = proposal['box']
+                ih, iw = image.shape[:2]
+                if x0 < 2 or y0 < 2 or x1 > iw - 2 or y1 > ih - 2:
+                    continue
+                if calls == 2:
+                    body = np.rot90(proposal['mask'])
+                    offset = (left + y0, bottom - x1)
+                else:
+                    body = proposal['mask']
+                    offset = (left + x0, top + y0)
+                area = np.count_nonzero(body)
+                placed = {'mask': body, 'offset': offset, 'score': proposal['score']}
+                common = intersection(placed, seed)
+                agreement = common / (seed_area + area - common)
+                if agreement < .70:
+                    continue
+                if any(intersection(placed, p) > .25 * min(area, np.count_nonzero(p['mask']))
+                       for p in existing):
+                    continue
+                matches.append((agreement, placed))
+            if not matches:
+                return None, None, calls
+            best.append(max(matches, key=lambda item: (item[0], item[1]['score']))[1])
+        first, second = best
+        common = intersection(first, second)
+        union = np.count_nonzero(first['mask']) + np.count_nonzero(second['mask']) - common
+        if common < .80 * union:
+            return None, None, calls
+        candidate = contour_candidate(first['mask'], first['offset'], reason='rechecked_body')
+        candidate.confidence = min(first['score'], second['score'])
+        candidate.counted = True
+        candidate.count_reason = 'tile_edge_recheck'
+        return candidate, first, calls
+
     def analyze(self,frame,settings,roi=None):
         settings.validate()
         effective=roi or automatic_camera_roi(frame)
@@ -307,7 +365,7 @@ class LocalInstanceSegmenter:
                         'visible_segment_count':0,
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
                         'thin_recheck_seeds':0,'thin_recheck_views':0,'thin_recheck_matches':0,
-                        'tile_edge_review_regions':0,
+                        'tile_edge_review_regions':0,'tile_edge_recheck_views':0,'tile_edge_recheck_matches':0,
                         **assign_instance_ids([])}
         view,offset=content_view(frame,effective)
         if view is None:return [],self.device
@@ -369,7 +427,19 @@ class LocalInstanceSegmenter:
         estimate_visible_segments(filtered,candidates)
         populate_body_widths(candidates,view.shape)
         edge_reviews = review_clipped_tiles(view, clipped, filtered, side) if clipped else []
-        candidates.extend(edge_reviews)
+        checked, confirmed = 0, 0
+        protected = list(filtered)
+        for index, review in enumerate(sorted(edge_reviews, key=lambda item: item.confidence, reverse=True)):
+            candidate, mask, calls = (self.recheck_tile_review(view, review, probability, protected)
+                                      if index < 2 else (None, None, 0))
+            checked += calls
+            if candidate is None:
+                candidates.append(review)
+                continue
+            confirmed += 1
+            protected.append(mask)
+            candidates.append(candidate)
+        views += checked
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
             if c.path is not None:c.path=c.path+np.asarray(offset)
@@ -382,7 +452,8 @@ class LocalInstanceSegmenter:
                         'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85},
                         'visible_segment_count':visible_segment_count(candidates),
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
-                        'tile_edge_review_regions':len(edge_reviews),
+                        'tile_edge_review_regions':len(edge_reviews)-confirmed,
+                        'tile_edge_recheck_views':checked,'tile_edge_recheck_matches':confirmed,
                         **recheck,
                         **counts}
         return candidates,self.device

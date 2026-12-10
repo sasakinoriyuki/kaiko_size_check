@@ -208,6 +208,45 @@ class InstanceTests(unittest.TestCase):
         existing = {'mask': pale[:, :200], 'offset': (0, 0)}
         self.assertEqual(review_clipped_tiles(frame, clipped, [existing], 512), [])
 
+    def test_tile_review_confirmation_requires_two_views_and_holds_length(self):
+        from instance_geometry import contour_candidate
+
+        view = np.full((480, 400, 3), (85, 135, 162), np.uint8)
+        body = np.zeros(view.shape[:2], np.uint8)
+        cv2.ellipse(body, (135, 230), (34, 137), 9, 0, 360, 1, -1)
+        view[body > 0] = (173, 165, 156)
+        review = contour_candidate(body, reason='tile_edge_review')
+        heatmap = body.astype(np.float32)
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        orientations = []
+
+        def predict(view, size, confidence):
+            self.assertEqual((size, confidence), (384, .60))
+            orientations.append(view.shape[:2])
+            mask = (view[:, :, 0] > 150).astype(np.uint8)
+            x, y, w, h = cv2.boundingRect(mask)
+            return [{'mask': mask[y:y+h, x:x+w], 'box': (x, y, x+w, y+h), 'score': .9}]
+
+        engine.predict = predict
+        candidate, proposal, calls = engine.recheck_tile_review(view, review, heatmap, [])
+        self.assertEqual(calls, 2)
+        self.assertEqual(orientations[0], orientations[1][::-1])
+        self.assertTrue(candidate.counted)
+        self.assertEqual(candidate.count_reason, 'tile_edge_recheck')
+        self.assertEqual(candidate.reason, 'rechecked_body')
+        self.assertIsNone(candidate.length_px)
+        self.assertIsNone(candidate.visible_length_px)
+        self.assertIsNone(candidate.width_px)
+        self.assertEqual(cv2.boundingRect(candidate.contour.astype(np.int32)),
+                         cv2.boundingRect(review.contour.astype(np.int32)))
+
+        orientations.clear()
+        engine.predict = lambda *args: predict(*args) if not orientations else []
+        self.assertEqual(engine.recheck_tile_review(view, review, heatmap, []), (None, None, 2))
+        engine.predict = predict
+        self.assertEqual(engine.recheck_tile_review(view, review, heatmap * 0, []), (None, None, 0))
+        self.assertEqual(engine.recheck_tile_review(view, review, heatmap, [proposal]), (None, None, 1))
+
     def test_worker_routes_instance_model_and_returns_provenance(self):
         class Engine:
             metadata={'model_version':'test-instance','inference_threshold':.35,

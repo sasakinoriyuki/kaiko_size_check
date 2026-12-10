@@ -145,11 +145,13 @@ def run(channel):
                     # Import the app from the extracted package and the fixture from source.
                     fixture_code = (
                         "import sys, unittest; sys.path[:0] = sys.argv[1:3];"
-                        "suite = unittest.defaultTestLoader.loadTestsFromName("
+                        "suite = unittest.defaultTestLoader.loadTestsFromNames(["
                         "'test_instance_detector.InstanceTests."
-                        "test_clipped_tiles_add_one_review_outline_without_counting_or_measuring');"
+                        "test_clipped_tiles_add_one_review_outline_without_counting_or_measuring',"
+                        "'test_instance_detector.InstanceTests."
+                        "test_tile_review_confirmation_requires_two_views_and_holds_length']);"
                         "result = unittest.TextTestRunner(verbosity=2).run(suite);"
-                        "raise SystemExit(not result.wasSuccessful() or result.testsRun != 1)"
+                        "raise SystemExit(not result.wasSuccessful() or result.testsRun != 2)"
                     )
                     subprocess.run([str(interpreter),'-I','-X','utf8','-c',fixture_code,
                                     str(staged/'_internal'),str(SOURCE)],
