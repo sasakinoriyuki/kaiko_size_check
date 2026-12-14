@@ -2,6 +2,7 @@
 import csv
 import json
 from pathlib import Path
+from queue import Queue
 import tempfile
 import time
 from types import SimpleNamespace
@@ -12,9 +13,10 @@ from zipfile import ZipFile
 import cv2
 import numpy as np
 
+from ai_measurement import AIJob
 from app import App, Capture, application_version
 from coin_scale import CoinRim, find_coin_rim
-from measurement import Settings, demo_frame
+from measurement import Candidate, Settings, demo_frame
 
 
 class FakeValue:
@@ -41,6 +43,7 @@ def headless_app(directory):
     app.source = "test.png"
     app.ppmm = 10
     app.calibration_points = [(700, 450), (800, 450)]
+    app.calibration_coin = app.coin_reference = app.coin_preview = None
     app.roi = None
     app.position = None
     app.mode = "auto"
@@ -66,6 +69,14 @@ def headless_app(directory):
 def read_rows(path):
     with path.open(encoding="utf-8-sig", newline="") as f:
         return list(csv.DictReader(f))
+
+
+def coin_frame(radius=60, denomination='1'):
+    frame = np.full((300, 480, 3), 96, np.uint8)
+    cv2.circle(frame, (125, 145), radius, (194, 194, 195), -1)
+    cv2.putText(frame, denomination, (103, 169), cv2.FONT_HERSHEY_SIMPLEX, 2,
+                (140, 140, 140), 4, cv2.LINE_AA)
+    return frame
 
 
 class ApplicationTests(unittest.TestCase):
@@ -135,6 +146,71 @@ class ApplicationTests(unittest.TestCase):
         rim = find_coin_rim(image, (174, 135))
         self.assertIsNotNone(rim)
         self.assertAlmostEqual(rim.radius, 123, delta=2)
+
+    def test_live_coin_reference_falls_back_to_pixels_and_resumes(self):
+        frame = coin_frame()
+        rim = find_coin_rim(frame, (125, 145))
+        self.assertIsNotNone(rim)
+        with tempfile.TemporaryDirectory() as directory:
+            app = headless_app(directory)
+            app.frame = frame
+            app.set_calibration(rim.diameter_points, 20, coin=rim)
+            confirmed_series, scale = app.series, app.ppmm
+            app.root = SimpleNamespace(after=lambda *_: None)
+            app.capture = SimpleNamespace(frames=Queue(), camera=False, terminal=None)
+
+            def tick(sample):
+                app.last_analysis = 0
+                app.capture.frames.put((sample, 1, time.monotonic()))
+                app.tick()
+
+            tick(coin_frame(denomination='5'))
+            self.assertIsNone(app.ppmm)
+            self.assertIsNone(app.calibration_coin)
+            self.assertNotEqual(app.series, confirmed_series)
+            self.assertIn('1円玉を確認できないためpx表示', app.result.get())
+            saved = app.save_sample()
+            with ZipFile(saved) as archive:
+                info = json.loads(archive.read(saved.stem + '.json'))
+            self.assertIsNone(info['pixels_per_mm'])
+            self.assertNotIn('calibration_reference', info)
+
+            tick(coin_frame(radius=75))
+            self.assertIsNone(app.ppmm)
+            tick((frame * .90).astype(np.uint8))
+            self.assertEqual(app.ppmm, scale)
+            self.assertEqual(app.calibration_coin, rim)
+            self.assertEqual(app.calibration_points, rim.diameter_points)
+
+            app.clear_scale()
+            tick(frame)
+            self.assertIsNone(app.ppmm)
+            self.assertIsNone(app.coin_reference)
+
+    def test_live_ai_converts_using_the_frame_analyzed_by_the_worker(self):
+        frame = coin_frame()
+        rim = find_coin_rim(frame, (125, 145))
+        self.assertIsNotNone(rim)
+        with tempfile.TemporaryDirectory() as directory:
+            app = headless_app(directory)
+            app.frame = frame
+            app.set_calibration(rim.diameter_points, 20, coin=rim)
+            app.capture = object()
+            app.ai_mode = 'live'
+
+            def publish_frame(sample):
+                body = Candidate(np.array([[250, 120], [370, 120], [370, 150], [250, 150]]),
+                                 None, 120., 'fixture', counted=True)
+                job = AIJob(sample, 2, app.settings, None, (app.series, app.ai_generation), backend='instance')
+                reply = {'job': job, 'error': None, 'candidates': [body], 'device': 'cpu', 'seconds': 1.}
+                app.ai_worker = SimpleNamespace(receive=lambda: reply)
+                app.poll_ai()
+                return app.last_model_info['instances'][0]['full_length_cm']
+
+            self.assertIsNone(publish_frame(np.full_like(frame, 96)))
+            self.assertIsNone(app.ppmm)
+            self.assertAlmostEqual(publish_frame(frame), 2., delta=.03)
+            self.assertIsNotNone(app.ppmm)
 
     def test_release_version_is_local_and_ignores_invalid_metadata(self):
         with tempfile.TemporaryDirectory() as directory:

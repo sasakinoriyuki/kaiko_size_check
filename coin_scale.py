@@ -6,6 +6,9 @@ import numpy as np
 
 
 ONE_YEN_DIAMETER_MM = 20.0
+PATTERN_SIZE = 48
+_rows, _cols = np.ogrid[:PATTERN_SIZE, :PATTERN_SIZE]
+PATTERN_INTERIOR = (_rows - 23.5)**2 + (_cols - 23.5)**2 < 18.5**2
 
 
 @dataclass(frozen=True)
@@ -17,6 +20,45 @@ class CoinRim:
     @property
     def diameter_points(self):
         return [(self.x - self.radius, self.y), (self.x + self.radius, self.y)]
+
+
+def coin_pattern(frame, rim):
+    step = 2 * rim.radius / PATTERN_SIZE
+    start = (PATTERN_SIZE - 1) * step / 2
+    transform = np.float32([[step, 0, rim.x - start], [0, step, rim.y - start]])
+    patch = cv2.warpAffine(frame, transform, (PATTERN_SIZE, PATTERN_SIZE),
+                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    values = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)[PATTERN_INTERIOR].astype(np.float32)
+    values -= values.mean()
+    contrast = np.linalg.norm(values)
+    if contrast < 3 * np.sqrt(values.size):
+        return None
+    return values / contrast
+
+
+@dataclass(frozen=True)
+class CoinReference:
+    """A user-confirmed scale and the appearance used to validate later frames."""
+    rim: CoinRim
+    pattern: np.ndarray | None
+
+    def is_visible(self, frame):
+        if self.pattern is None:
+            return False
+        rim = self.rim
+        x, y = round(rim.x), round(rim.y)
+        margin = round(1.35 * rim.radius)
+        left, top = max(0, x - margin), max(0, y - margin)
+        crop = frame[top:y + margin + 1, left:x + margin + 1]
+        candidate = find_coin_rim(crop, (rim.x - left, rim.y - top))
+        if candidate is None:
+            return False
+        candidate = CoinRim(candidate.x + left, candidate.y + top, candidate.radius)
+        if (abs(candidate.radius - rim.radius) > max(1.5, .04 * rim.radius)
+                or np.hypot(candidate.x - rim.x, candidate.y - rim.y) > max(2., .10 * rim.radius)):
+            return False
+        pattern = coin_pattern(frame, candidate)
+        return pattern is not None and float(pattern @ self.pattern) >= .80
 
 
 def circular_outline(contour, point, shape):

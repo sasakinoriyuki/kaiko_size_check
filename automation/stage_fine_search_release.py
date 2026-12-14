@@ -29,7 +29,7 @@ def stage_candidate(source, output, unpacked, channel, *, with_coin=False):
         raise ValueError('The signed base has changed; review the update against the new release.')
     base_archive = download_package(base)
     unpack_release(base_archive, base, unpacked.parent / f'{channel}-base')
-    version = '2026.12.14-coin-check' if with_coin else VERSION
+    version = '2026.12.14-coin-live-check' if with_coin else VERSION
     updates = {DETECTOR: (source / 'instance_detector.py').read_bytes()}
     if with_coin:
         for name in ('app.py', 'coin_scale.py'):

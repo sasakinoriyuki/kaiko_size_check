@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from measurement import Settings, analyze, calibrate, channel_roi, demo_frame, polyline_length, summarize
-from coin_scale import ONE_YEN_DIAMETER_MM, find_coin_rim
+from coin_scale import ONE_YEN_DIAMETER_MM, CoinReference, coin_pattern, find_coin_rim
 from ai_measurement import AIJob, AIWorker
 from instance_counting import count_summary
 from visible_measurement import visible_segment_count
@@ -108,6 +108,7 @@ class App:
         self.ppmm = None
         self.calibration_points = []
         self.calibration_coin = None
+        self.coin_reference = None
         self.coin_preview = None
         self.roi = None
         self.mode = "auto"
@@ -323,6 +324,7 @@ class App:
         self.ppmm = None
         self.calibration_points = []
         self.calibration_coin = None
+        self.coin_reference = None
         self.coin_preview = None
         self.roi = None
         self.points = []
@@ -490,6 +492,7 @@ class App:
         self.ppmm = calibrate(points, known_mm)
         self.calibration_points = list(points)
         self.calibration_coin = coin
+        self.coin_reference = CoinReference(coin, coin_pattern(self.frame, coin)) if coin is not None else None
         self.new_series()
         self.mode, self.points = "auto", []
         self.process()
@@ -517,6 +520,27 @@ class App:
         else:
             self.tell("1円玉の中央をクリックし直すか、『基準線を2点指定』を使ってください。")
         self.render()
+
+    def refresh_coin_scale(self):
+        """Validate the confirmed scale on the exact frame being measured."""
+        reference = self.coin_reference
+        if reference is None:
+            return
+        visible = reference.is_visible(self.frame)
+        if visible == (self.calibration_coin is not None):
+            return
+        self.calibration_coin = reference.rim if visible else None
+        self.calibration_points = reference.rim.diameter_points if visible else []
+        self.ppmm = 2 * reference.rim.radius / ONE_YEN_DIAMETER_MM if visible else None
+        # Start a new measurement series whenever the units change.
+        self.new_series()
+
+    def scale_description(self):
+        if getattr(self, "calibration_coin", None) is not None:
+            return "1円玉で換算"
+        if getattr(self, "coin_reference", None) is not None:
+            return "1円玉を確認できないためpx表示"
+        return "基準線で換算" if self.ppmm is not None else "基準未設定（px）"
 
     def undo(self):
         if self.points:
@@ -635,6 +659,7 @@ class App:
     def clear_scale(self):
         self.ppmm, self.calibration_points = None, []
         self.calibration_coin = None
+        self.coin_reference = None
         self.mode, self.points = "auto", []
         self.new_series()
         self.process()
@@ -858,6 +883,8 @@ class App:
             return
         # Draw masks only on the exact frame sent to the worker.
         self.frame, self.position = job.frame, job.position
+        if self.capture is not None and self.ai_mode == "live":
+            self.refresh_coin_scale()
         self.last_model_info = ({key: result.get(key) for key in ('model_version', 'inference_threshold', 'model_sha256')
                                  if result.get(key) is not None} if job.backend.startswith('scratch') or job.backend == 'instance' else {})
         if job.backend == 'instance':
@@ -1039,12 +1066,14 @@ class App:
         unit = stats["unit"]
         mean = f"{stats['mean']:.1f} {unit}" if stats["mean"] is not None else "--"
         span = f"{stats['min']:.1f}〜{stats['max']:.1f} {unit}" if stats["count"] else "--"
-        scale = "基準設定済み" if self.ppmm is not None else "基準未設定（px）"
+        scale = self.scale_description()
         if method == 'auto_instance_estimate':
             populate_body_widths(self.candidates,self.frame.shape)
             counts=count_summary(self.candidates)
             partials=visible_segment_count(self.candidates)
-            size_scale='基準設定済み（個体はpx／cm）' if self.ppmm is not None else 'cm表示：1円玉か基準線を設定'
+            size_scale = scale if getattr(self, "coin_reference", None) is not None else (
+                "基準設定済み（個体はpx／cm）" if self.ppmm is not None else "cm表示：1円玉か基準線を設定"
+            )
             self.result.set(prefix + f"頭数推定 {counts['estimated_count']} 頭（画面内）\n頭数の要確認 {counts['uncertain_regions']} 候補\n全長推定 {counts['measured_count']} 匹分\n全長保留 {counts['unmeasured_count']} 頭（可視部 {partials} 頭）\n全長平均 {mean}\n最小〜最大 {span}\n{size_scale}")
             self.items.delete(0,'end')
             reasons={'low_confidence':'検出の確信度不足','edge':'画面端','fragmented':'輪郭の欠け','branch':'輪郭の分岐','loop':'輪郭の重なり','overlap':'個体の重なり','overlap_at_end':'頭尾の重なり','shape':'形状確認','short':'小さすぎる','outside_mask':'中心線の確認','rechecked_body':'拡大再確認・頭尾は未確認'}
@@ -1204,6 +1233,7 @@ class App:
                         if self.frame is not None and frame.shape[:2] != self.frame.shape[:2]:
                             self.ppmm, self.calibration_points, self.roi = None, [], None
                             self.calibration_coin = None
+                            self.coin_reference = None
                             self.frame, self.candidates, self.mask = None, [], None
                             self.new_series()
                             self.tell("映像解像度が変わったため、基準と範囲を解除しました。")
@@ -1213,6 +1243,7 @@ class App:
                                 self.request_ai(frame, position)
                         else:
                             self.frame, self.position = frame, position
+                            self.refresh_coin_scale()
                             self.process()
             if self.capture.camera and not self.paused and not self.ended:
                 # Drivers sometimes block without reporting an error. Never retain a live value forever.

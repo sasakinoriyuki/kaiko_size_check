@@ -133,6 +133,8 @@ def run(installed_root,expected_version,rounds=3,coin_trial=False):
             coin_frame = np.full((300, 420, 3), 96, np.uint8)
             cv2.circle(coin_frame, (201, 144), 65, (193, 194, 197), -1)
             cv2.circle(coin_frame, (201, 144), 49, (233, 234, 236), 2)
+            cv2.putText(coin_frame, '1', (181, 167), cv2.FONT_HERSHEY_SIMPLEX, 2,
+                        (140, 140, 140), 4, cv2.LINE_AA)
             app.set_static(coin_frame, 'synthetic-coin.png')
             root.update()
             app.begin('coin')
@@ -150,6 +152,16 @@ def run(installed_root,expected_version,rounds=3,coin_trial=False):
             assert coin_report['calibration_reference']['method'] == 'confirmed_one_yen_rim'
             assert coin_report['calibration_reference']['diameter_mm'] == 20
             assert abs(coin_report['calibration_reference']['diameter_px'] - 130) < 4
+            initial_scale = app.ppmm
+            app.frame = np.full_like(coin_frame, 96)
+            app.refresh_coin_scale()
+            assert app.ppmm is None
+            _, pixel_report = read_sample_zip(app.save_sample())
+            assert pixel_report['pixels_per_mm'] is None
+            assert 'calibration_reference' not in pixel_report
+            app.frame = coin_frame
+            app.refresh_coin_scale()
+            assert app.ppmm == initial_scale
             app.clear_scale()
             assert app.ppmm is None and app.calibration_coin is None
         report={'release':expected_version,'rounds':rounds,'cases':results,
@@ -158,6 +170,7 @@ def run(installed_root,expected_version,rounds=3,coin_trial=False):
                 'individual_pixel_and_cm_dimensions':True,'improvement_mode_gui_verified':True,
                 'corrections_prepared_via_gui':True,
                 'one_yen_scale_verified_with_synthetic_coin':coin_trial,
+                'one_yen_scale_requires_reference_in_later_frames':coin_trial,
                 'runtime':info['runtime']}
         print(json.dumps(report),flush=True)
         return report
