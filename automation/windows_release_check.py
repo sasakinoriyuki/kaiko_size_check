@@ -136,9 +136,10 @@ def run(channel):
             from stage_fine_search_release import stage_candidate
             output=Path(os.environ['RUNNER_TEMP'])/'kaiko-staged-updates'
             profile_only = os.environ.get('KAIKO_STAGE_PROFILE_ONLY') == '1'
+            coin_check = os.environ.get('KAIKO_STAGE_COIN') == '1'
             for profile in ((channel,) if profile_only else ('school','parsonal')):
                 staged=base/(profile+' v14 candidate')
-                candidate=stage_candidate(SOURCE,output/profile,staged,profile)
+                candidate=stage_candidate(SOURCE,output/profile,staged,profile,with_coin=coin_check)
                 shutil.copyfile(root/'_internal/models/silkworm_dsri.pt',
                                 staged/'_internal/models/silkworm_dsri.pt')
                 if profile_only:
@@ -156,8 +157,11 @@ def run(channel):
                     subprocess.run([str(interpreter),'-I','-X','utf8','-c',fixture_code,
                                     str(staged/'_internal'),str(SOURCE)],
                                    cwd=staged,env=env,check=True,timeout=90)
-                subprocess.run([str(interpreter),'-I','-X','utf8',str(SOURCE/'automation/runtime_gui_check.py'),
-                                '--installed-root',str(staged),'--expected-version',candidate['version'],'--rounds','1'],
+                gui = [str(interpreter),'-I','-X','utf8',str(SOURCE/'automation/runtime_gui_check.py'),
+                       '--installed-root',str(staged),'--expected-version',candidate['version'],'--rounds','1']
+                if coin_check:
+                    gui.append('--coin-trial')
+                subprocess.run(gui,
                                cwd=staged,env=env,check=True,timeout=180)
         report={'channel':channel,'release':info['version'],'signed_bat_fresh_and_repeat_start':True,
                 'same_runtime_reused':True,'old_data_preserved':True,'one_unchanged_bat':True,

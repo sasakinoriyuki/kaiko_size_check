@@ -20,6 +20,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from measurement import Settings, analyze, calibrate, channel_roi, demo_frame, polyline_length, summarize
+from coin_scale import ONE_YEN_DIAMETER_MM, find_coin_rim
 from ai_measurement import AIJob, AIWorker
 from instance_counting import count_summary
 from visible_measurement import visible_segment_count
@@ -106,6 +107,8 @@ class App:
         self.position = None
         self.ppmm = None
         self.calibration_points = []
+        self.calibration_coin = None
+        self.coin_preview = None
         self.roi = None
         self.mode = "auto"
         self.points = []
@@ -169,6 +172,7 @@ class App:
         self.known = tk.StringVar(value="10")
         ttk.Entry(tools, textvariable=self.known, width=6).pack(side="left", padx=4)
         ttk.Label(tools, text="mm").pack(side="left")
+        ttk.Button(tools, text="1円玉で基準を合わせる", command=lambda: self.begin("coin")).pack(side="left", padx=5)
         ttk.Button(tools, text="基準を解除（px）", command=self.clear_scale).pack(side="left", padx=6)
         ttk.Button(tools, text="② 測定範囲を2点指定", command=lambda: self.begin("roi")).pack(side="left")
         ttk.Button(tools, text="範囲を全体に戻す", command=self.clear_roi).pack(side="left", padx=5)
@@ -190,7 +194,7 @@ class App:
                                   values=(["自動計測（1〜5齢）", "自作モデル（試験）", "自作輪郭（比較）", "自作輪郭（以前のv6）", "色と形（試験）"] + ([] if os.environ.get("KAIKO_ONE_CLICK") == "1" else ["MobileSAM（従来）"])), state="readonly", width=24)
         engine_menu.pack(side="left", padx=5)
         engine_menu.bind("<<ComboboxSelected>>", self.change_ai_engine)
-        ttk.Label(engines, text="自動計測：画像・カメラを開くと開始。個体のcm表示には基準線を設定します。").pack(side="left", padx=8)
+        ttk.Label(engines, text="自動計測は画像・カメラを開くと開始。cm表示は1円玉か基準線を設定します。").pack(side="left", padx=8)
         ai = ttk.Frame(self.root, padding=(8, 5))
         ai.pack(fill="x")
         ttk.Button(ai, text="AIでこの画面を解析", command=self.start_ai_once).pack(side="left")
@@ -318,6 +322,8 @@ class App:
         self.position = None
         self.ppmm = None
         self.calibration_points = []
+        self.calibration_coin = None
+        self.coin_preview = None
         self.roi = None
         self.points = []
         self.prompt_labels, self.prompt_candidates = [], []
@@ -431,6 +437,7 @@ class App:
         self.result.set("一時停止・操作中\n自動測定の更新を停止しています。")
         self.write_obs("蚕CHANNEL | 設定・手動測定中 | 自動測定値なし")
         descriptions = {"calibrate": "基準の長さをmmで入力し、映像内の基準線の両端をクリックしてください。",
+                        "coin": "蚕と同じ高さに置いた1円玉の中央付近をクリックしてください。硬貨の外縁を確認してから基準に使います。",
                         "roi": "測定範囲の左上と右下をクリックしてください。定規や配信UIを範囲から外します。",
                         "manual": "一時停止しました。頭の先から尾の先まで、体の中央を曲がりに沿って順にクリックし、確定してください。隠れた部分は測れません。",
                         "ai_point": "一時停止しました。1匹の体の上を左クリックし、『指定した点で再検出』を押します。体に点を追加、背景を右クリックして絞り込めます。"}
@@ -446,6 +453,9 @@ class App:
         h, w = self.frame.shape[:2]
         if not (0 <= x < w and 0 <= y < h):
             return
+        if self.mode == "coin":
+            self.confirm_coin_scale((x, y))
+            return
         if self.mode == "ai_point" and self.roi:
             x0, y0, x1, y1 = self.roi
             if not (x0 <= x < x1 and y0 <= y < y1):
@@ -457,17 +467,11 @@ class App:
             self.invalidate_prompt()
         if self.mode == "calibrate" and len(self.points) == 2:
             try:
-                ppmm = calibrate(self.points, float(self.known.get()))
+                self.set_calibration(self.points, float(self.known.get()))
             except ValueError as exc:
                 self.points = []
                 messagebox.showerror("基準線", str(exc))
                 return
-            self.ppmm = ppmm
-            self.calibration_points = list(self.points)
-            self.new_series()
-            self.mode, self.points = "auto", []
-            self.process()
-            self.tell(f"基準設定: {ppmm:.3f} px/mm。一時停止中です。カメラや容器の高さ・ズームを変えたら再設定してください。")
         elif self.mode == "roi" and len(self.points) == 2:
             a, b = self.points
             roi = (int(min(a[0], b[0])), int(min(a[1], b[1])), int(max(a[0], b[0])), int(max(a[1], b[1])))
@@ -480,6 +484,38 @@ class App:
             self.mode, self.points = "auto", []
             self.process()
             self.tell("測定範囲を設定しました。一時停止中です。再生ボタンで自動測定に戻ります。")
+        self.render()
+
+    def set_calibration(self, points, known_mm, *, coin=None):
+        self.ppmm = calibrate(points, known_mm)
+        self.calibration_points = list(points)
+        self.calibration_coin = coin
+        self.new_series()
+        self.mode, self.points = "auto", []
+        self.process()
+        name = "1円玉（直径20 mm）" if coin is not None else "基準線"
+        self.tell(f"{name}を設定しました（{self.ppmm:.3f} px/mm）。カメラの位置やズームを変えたら再設定してください。")
+
+    def confirm_coin_scale(self, point):
+        rim = find_coin_rim(self.frame, point)
+        if rim is None:
+            self.tell("硬貨の外縁を確認できません。縁が一周見える画像で試すか、『基準線を2点指定』を使ってください。")
+            return
+        self.coin_preview = rim
+        self.render()
+        try:
+            accepted = messagebox.askyesno(
+                "1円玉で基準を設定",
+                "青い円は1円玉の外縁に合っていますか？\n"
+                "硬貨が水平で蚕とほぼ同じ高さにある場合は、直径20 mmを基準にします。",
+                parent=self.root,
+            )
+        finally:
+            self.coin_preview = None
+        if accepted:
+            self.set_calibration(rim.diameter_points, ONE_YEN_DIAMETER_MM, coin=rim)
+        else:
+            self.tell("1円玉の中央をクリックし直すか、『基準線を2点指定』を使ってください。")
         self.render()
 
     def undo(self):
@@ -598,6 +634,7 @@ class App:
 
     def clear_scale(self):
         self.ppmm, self.calibration_points = None, []
+        self.calibration_coin = None
         self.mode, self.points = "auto", []
         self.new_series()
         self.process()
@@ -649,6 +686,14 @@ class App:
             "manual_points_source_xy": self.points if self.mode == "manual" else [],
             "note": "Source pixels without overlays. Detection candidates are not ground-truth labels.",
         }
+        coin = getattr(self, "calibration_coin", None)
+        if coin is not None:
+            metadata["calibration_reference"] = {
+                "method": "confirmed_one_yen_rim",
+                "diameter_mm": ONE_YEN_DIAMETER_MM,
+                "center_source_xy": [coin.x, coin.y],
+                "diameter_px": 2 * coin.radius,
+            }
         if self.mode == "ai_point" and self.prompt_selected is not None:
             c = self.prompt_candidates[self.prompt_selected]
             metadata["assisted_selection"] = {
@@ -999,7 +1044,7 @@ class App:
             populate_body_widths(self.candidates,self.frame.shape)
             counts=count_summary(self.candidates)
             partials=visible_segment_count(self.candidates)
-            size_scale='基準設定済み（個体はpx／cm）' if self.ppmm is not None else 'cm表示：①の基準線を設定'
+            size_scale='基準設定済み（個体はpx／cm）' if self.ppmm is not None else 'cm表示：1円玉か基準線を設定'
             self.result.set(prefix + f"頭数推定 {counts['estimated_count']} 頭（画面内）\n頭数の要確認 {counts['uncertain_regions']} 候補\n全長推定 {counts['measured_count']} 匹分\n全長保留 {counts['unmeasured_count']} 頭（可視部 {partials} 頭）\n全長平均 {mean}\n最小〜最大 {span}\n{size_scale}")
             self.items.delete(0,'end')
             reasons={'low_confidence':'検出の確信度不足','edge':'画面端','fragmented':'輪郭の欠け','branch':'輪郭の分岐','loop':'輪郭の重なり','overlap':'個体の重なり','overlap_at_end':'頭尾の重なり','shape':'形状確認','short':'小さすぎる','outside_mask':'中心線の確認','rechecked_body':'拡大再確認・頭尾は未確認'}
@@ -1093,7 +1138,10 @@ class App:
                 cv2.putText(frame,str(c.instance_id),(int(x),int(y)),cv2.FONT_HERSHEY_SIMPLEX,.65,(0,200,255),1)
         if self.roi:
             cv2.rectangle(frame, self.roi[:2], self.roi[2:], (230, 180, 30), 2)
-        if len(self.calibration_points) == 2:
+        coin = self.coin_preview or self.calibration_coin
+        if coin is not None:
+            cv2.circle(frame, (round(coin.x), round(coin.y)), round(coin.radius), (255, 155, 35), 3)
+        elif len(self.calibration_points) == 2:
             pts = np.rint(self.calibration_points).astype(np.int32)
             cv2.line(frame, tuple(pts[0]), tuple(pts[1]), (255, 180, 30), 2)
         if self.points:
@@ -1155,6 +1203,7 @@ class App:
                     if self.frame is None or time.monotonic() - self.last_analysis >= .5:
                         if self.frame is not None and frame.shape[:2] != self.frame.shape[:2]:
                             self.ppmm, self.calibration_points, self.roi = None, [], None
+                            self.calibration_coin = None
                             self.frame, self.candidates, self.mask = None, [], None
                             self.new_series()
                             self.tell("映像解像度が変わったため、基準と範囲を解除しました。")

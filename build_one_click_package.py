@@ -11,7 +11,7 @@ from secure_updates import unpack_release
 
 CODE = ['app.py','measurement.py','ai_measurement.py','scratch_measurement.py','silkworm_scratch.py','silkworm_texture.py','start_scratch_app.py','check_environment.py','prepare_training_images.py','collect_youtube_samples.py','bootstrap.py','bootstrap_windows.ps1','instance_lock.py','secure_updates.py','run_app.py','update_and_start.py','requirements.txt','runtime.json','update_channel.json','update_public_key.json','ONE_CLICK.md','LICENSE']
 CODE += ['instance_detector.py','instance_geometry.py','instance_counting.py','visible_measurement.py','THIRD_PARTY.md','ACCURACY.md']
-CODE += ['body_dimensions.py']
+CODE += ['body_dimensions.py', 'coin_scale.py']
 CODE += ['improvement_review.py','improvement_ui.py','IMPROVEMENT_MODE.md']
 CODE += ['review_learning.py']
 CODE += ['archive_batch.py','archive_batch_ui.py','archive_tools.py','archive_review.py','archive_history.py','archive_completion_history.json','ARCHIVE_AUTOMATION.md']

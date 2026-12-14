@@ -1,4 +1,4 @@
-name: Check tile review on Windows
+name: Check recognition and one-yen calibration on Windows
 
 on:
   push:
@@ -23,6 +23,7 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
       KAIKO_STAGE_V14: '1'
       KAIKO_STAGE_PROFILE_ONLY: '1'
+      KAIKO_STAGE_COIN: '1'
     steps:
       - uses: actions/checkout@v4
         with:

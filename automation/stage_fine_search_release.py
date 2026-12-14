@@ -1,7 +1,6 @@
-"""Prepare the two v14 release candidates from the approved signed v13 archives.
+"""Prepare development candidates from the approved signed v13 archives.
 
-This stages only the reviewed fine-search change. It does not sign anything,
-advance a feed or copy runtime data into a distribution.
+Stage approved source files for testing. Never copy runtime data into a package.
 """
 from hashlib import sha256
 from io import BytesIO
@@ -19,7 +18,7 @@ MANIFEST = '_internal/update_manifest.json'
 DETECTOR = '_internal/instance_detector.py'
 
 
-def stage_candidate(source, output, unpacked, channel):
+def stage_candidate(source, output, unpacked, channel, *, with_coin=False):
     if channel not in {'school', 'parsonal'}:
         raise ValueError('Unknown release channel')
 
@@ -30,25 +29,32 @@ def stage_candidate(source, output, unpacked, channel):
         raise ValueError('The signed base has changed; review the update against the new release.')
     base_archive = download_package(base)
     unpack_release(base_archive, base, unpacked.parent / f'{channel}-base')
-    updated_code = (source / 'instance_detector.py').read_bytes()
+    version = '2026.12.14-coin-check' if with_coin else VERSION
+    updates = {DETECTOR: (source / 'instance_detector.py').read_bytes()}
+    if with_coin:
+        for name in ('app.py', 'coin_scale.py'):
+            updates['_internal/' + name] = (source / name).read_bytes()
 
     package = BytesIO()
     with zipfile.ZipFile(BytesIO(base_archive)) as original:
         manifest = json.loads(original.read(MANIFEST))
-        old_digest = manifest['files'][DETECTOR]
-        new_digest = sha256(updated_code).hexdigest()
-        if new_digest == old_digest:
-            raise ValueError('Fine-search source is already present in the signed base.')
-        manifest['files'][DETECTOR] = new_digest
-        manifest.update(version=VERSION, release_sequence=SEQUENCE)
+        for name, content in updates.items():
+            digest = sha256(content).hexdigest()
+            if manifest['files'].get(name) == digest:
+                raise ValueError('The staged source is already present in the signed base.')
+            manifest['files'][name] = digest
+        manifest.update(version=version, release_sequence=SEQUENCE)
         with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as candidate:
             for name in original.namelist():
-                payload = original.read(name)
                 if name == MANIFEST:
                     payload = json.dumps(manifest, ensure_ascii=False, indent=2).encode('utf-8')
-                elif name == DETECTOR:
-                    payload = updated_code
+                elif name in updates:
+                    payload = updates[name]
+                else:
+                    payload = original.read(name)
                 candidate.writestr(original.getinfo(name), payload)
+            for name in updates.keys() - set(original.namelist()):
+                candidate.writestr(zipfile.ZipInfo(name), updates[name], compress_type=zipfile.ZIP_DEFLATED)
 
     raw = package.getvalue()
     digest = sha256(raw).hexdigest()
@@ -56,7 +62,7 @@ def stage_candidate(source, output, unpacked, channel):
     info = {
         'schema': 1,
         'release_sequence': SEQUENCE,
-        'version': VERSION,
+        'version': version,
         'minimum_bootstrap': 2,
         'channel': channel,
         'encoding': 'base64',
@@ -67,13 +73,14 @@ def stage_candidate(source, output, unpacked, channel):
     unpack_release(raw, info, unpacked)
     with zipfile.ZipFile(BytesIO(base_archive)) as original, zipfile.ZipFile(package) as candidate:
         changed = {name for name in original.namelist() if original.read(name) != candidate.read(name)}
-    if changed != {MANIFEST, DETECTOR}:
+        changed.update(set(candidate.namelist()) - set(original.namelist()))
+    if changed != {MANIFEST, *updates}:
         raise AssertionError(f'Unexpected changes in staged update: {changed}')
 
     output.mkdir(parents=True, exist_ok=False)
     (output / 'payload.zip').write_bytes(raw)
     (output / 'release_info.json').write_text(json.dumps(info, indent=2), encoding='utf-8')
-    print(json.dumps({'staged_version': VERSION, 'channel': channel,
+    print(json.dumps({'staged_version': version, 'channel': channel,
                       'bytes': len(raw), 'sha256': digest,
-                      'detector_code_only': True, 'signed': False}), flush=True)
+                      'detector_code_only': not with_coin, 'signed': False}), flush=True)
     return info

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -12,6 +13,7 @@ import cv2
 import numpy as np
 
 from app import App, Capture, application_version
+from coin_scale import CoinRim, find_coin_rim
 from measurement import Settings, demo_frame
 
 
@@ -67,6 +69,73 @@ def read_rows(path):
 
 
 class ApplicationTests(unittest.TestCase):
+    def test_coin_rim_confirmation_uses_source_pixels_and_records_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = headless_app(directory)
+            app.root = object()
+            app.mode = "coin"
+            app.display_scale = .5
+            app.paused = True
+            rim = CoinRim(300, 200, 65)
+            with patch("app.find_coin_rim", return_value=rim) as find, \
+                 patch("app.messagebox.askyesno", return_value=True):
+                app.click(SimpleNamespace(x=150, y=100, num=1))
+            find.assert_called_once_with(app.frame, (300, 200))
+            self.assertEqual(app.ppmm, 6.5)
+            self.assertEqual(app.calibration_points, [(235, 200), (365, 200)])
+            self.assertIsNone(app.coin_preview)
+            self.assertEqual(app.mode, "auto")
+            saved = app.save_sample()
+            with ZipFile(saved) as archive:
+                metadata = json.loads(archive.read(saved.stem + ".json"))
+            self.assertEqual(metadata["calibration_reference"]["diameter_mm"], 20)
+            self.assertEqual(metadata["calibration_reference"]["diameter_px"], 130)
+            app.set_calibration([(10, 10), (110, 10)], 10)
+            self.assertEqual(app.ppmm, 10)
+            self.assertIsNone(app.calibration_coin)
+
+    def test_coin_rim_failure_or_cancel_preserves_current_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = headless_app(directory)
+            app.root = object()
+            app.mode = "coin"
+            original = app.calibration_points.copy()
+            with patch("app.find_coin_rim", return_value=None), patch("app.messagebox.askyesno") as ask:
+                app.confirm_coin_scale((300, 200))
+                ask.assert_not_called()
+            with patch("app.find_coin_rim", return_value=CoinRim(300, 200, 65)), \
+                 patch("app.messagebox.askyesno", return_value=False):
+                app.confirm_coin_scale((300, 200))
+            self.assertEqual(app.calibration_points, original)
+            self.assertEqual(app.ppmm, 10)
+            self.assertIsNone(app.coin_preview)
+
+    def test_coin_rim_prefers_outer_circle_and_rejects_a_steep_oval(self):
+        blank = np.full((280, 460, 3), 90, np.uint8)
+        centered = blank.copy()
+        cv2.circle(centered, (225, 130), 48, (180, 180, 183), -1)
+        cv2.circle(centered, (225, 130), 43, (208, 208, 210), 1)
+        rim = find_coin_rim(centered, (229, 128))
+        self.assertIsNotNone(rim)
+        self.assertAlmostEqual(rim.x, 225, delta=3)
+        self.assertAlmostEqual(rim.y, 130, delta=3)
+        self.assertAlmostEqual(rim.radius, 48, delta=3)
+        tilted = blank.copy()
+        cv2.ellipse(tilted, (225, 130), (53, 29), 0, 0, 360, (180, 180, 183), -1)
+        self.assertIsNone(find_coin_rim(tilted, (225, 130)))
+        self.assertIsNone(find_coin_rim(blank, (225, 130)))
+        centered[:, :220] = blank[:, :220]
+        self.assertIsNone(find_coin_rim(centered, (225, 130)))
+
+    def test_large_coin_keeps_outer_rim_inside_search_range(self):
+        image = np.full((280, 340, 3), 90, np.uint8)
+        center = (170, 140)
+        cv2.circle(image, center, 123, (180, 180, 183), -1)
+        cv2.circle(image, center, 86, (238, 238, 240), 3)
+        rim = find_coin_rim(image, (174, 135))
+        self.assertIsNotNone(rim)
+        self.assertAlmostEqual(rim.radius, 123, delta=2)
+
     def test_release_version_is_local_and_ignores_invalid_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'update_manifest.json'

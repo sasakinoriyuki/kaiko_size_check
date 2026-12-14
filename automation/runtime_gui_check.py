@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 import sys
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
-def run(installed_root,expected_version,rounds=3):
+def run(installed_root,expected_version,rounds=3,coin_trial=False):
     installed_root=Path(installed_root).resolve()
     os.environ['KAIKO_STORAGE_ROOT']=str(installed_root)
     sys.path.insert(0,str(installed_root/'_internal'))
@@ -127,11 +128,36 @@ def run(installed_root,expected_version,rounds=3):
         assert prepared['summary']['train_images']==prepared['summary']['validation_images']==1
         assert not prepared['summary']['model_applied']
         review.close()
+        if coin_trial:
+            app.stop_ai()
+            coin_frame = np.full((300, 420, 3), 96, np.uint8)
+            cv2.circle(coin_frame, (201, 144), 65, (193, 194, 197), -1)
+            cv2.circle(coin_frame, (201, 144), 49, (233, 234, 236), 2)
+            app.set_static(coin_frame, 'synthetic-coin.png')
+            root.update()
+            app.begin('coin')
+
+            def approve(*args, **kwargs):
+                assert abs(app.coin_preview.radius - 65) < 2
+                return True
+
+            with patch('app.messagebox.askyesno', side_effect=approve) as confirmation:
+                app.click(SimpleNamespace(x=201*app.display_scale, y=144*app.display_scale, num=1))
+                confirmation.assert_called_once()
+            assert abs(app.ppmm - 6.5) < .2
+            assert app.mode == 'auto' and app.coin_preview is None
+            _, coin_report = read_sample_zip(app.save_sample())
+            assert coin_report['calibration_reference']['method'] == 'confirmed_one_yen_rim'
+            assert coin_report['calibration_reference']['diameter_mm'] == 20
+            assert abs(coin_report['calibration_reference']['diameter_px'] - 130) < 4
+            app.clear_scale()
+            assert app.ppmm is None and app.calibration_coin is None
         report={'release':expected_version,'rounds':rounds,'cases':results,
                 'zip_reopened_and_reanalyzed':True,'portable_data':True,
                 'synthetic_inputs_only':True,'biological_accuracy_test':False,
                 'individual_pixel_and_cm_dimensions':True,'improvement_mode_gui_verified':True,
                 'corrections_prepared_via_gui':True,
+                'one_yen_scale_verified_with_synthetic_coin':coin_trial,
                 'runtime':info['runtime']}
         print(json.dumps(report),flush=True)
         return report
@@ -147,4 +173,5 @@ def run(installed_root,expected_version,rounds=3):
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--installed-root',required=True)
     p.add_argument('--expected-version',required=True);p.add_argument('--rounds',type=int,default=3)
-    a=p.parse_args();run(a.installed_root,a.expected_version,a.rounds)
+    p.add_argument('--coin-trial',action='store_true')
+    a=p.parse_args();run(a.installed_root,a.expected_version,a.rounds,a.coin_trial)
