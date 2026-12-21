@@ -16,7 +16,7 @@ class ImprovementWindow:
         from instance_lock import FileLock
         self.lock=FileLock(self.queue.folder/'.window.lock')
         if not self.lock.acquire():raise RuntimeError('改善モードは既に開いています。')
-        self.scan_result=None;self.closed=False;self.worker=None;self.revision=0;self.pending_auto=False
+        self.scan_result=None;self.closed=False;self.worker=None;self.revision=0;self.pending_auto=None
         self.work_thread=None;self.work_result=None
         top=ttk.Frame(root,padding=8);top.pack(fill='x')
         for label,command in [('輪郭を囲んで追加',self.begin),('選択した輪郭を描き直す',self.redraw),
@@ -47,15 +47,20 @@ class ImprovementWindow:
         self.zoom=tk.DoubleVar(value=1)
         ttk.Label(side,text='画像の拡大（スクロールで移動）').pack()
         ttk.Scale(side,from_=1,to=8,variable=self.zoom,command=lambda value:self.render()).pack(fill='x')
-        self.list=tk.Listbox(side,width=28,height=20);self.list.pack(fill='x');self.list.bind('<<ListboxSelect>>',self.select)
+        self.remaining = tk.StringVar(value='未確認 0件')
+        ttk.Button(side, textvariable=self.remaining, command=self.focus_next).pack(fill='x', pady=4)
+        self.list=tk.Listbox(side,width=28,height=14,exportselection=False);self.list.pack(fill='x');self.list.bind('<<ListboxSelect>>',self.select)
         ttk.Label(side,text='選択した蚕の見え方').pack(pady=(12,3))
         for text,value in [('頭から尾まで見える','full'),('部分・重なり・見切れ','partial'),('判断できない','unknown')]:
             ttk.Button(side,text=text,command=lambda v=value:self.visibility(v)).pack(fill='x',pady=3)
+        ttk.Label(side, text='N 次の候補　1 全身　2 部分　3 不明\nDelete 削除　Ctrl+Z 戻す').pack(pady=(8,0))
         ttk.Label(side,text='青：未確認の自動候補\n緑：修正した輪郭\n黄：選択中\n\n隠れた体を想像して囲まないでください。\n全身か不明なら「判断できない」で進められます。\n\n途中の修正は自動保存します。\n学習・送信は自動では行いません。',wraplength=210).pack(pady=15)
         self.canvas.bind('<Button-1>',self.click);self.canvas.bind('<Configure>',lambda e:self.render())
         root.bind('<Return>',lambda e:self.finish_polygon());root.bind('<Escape>',lambda e:self.cancel())
         root.bind('<Control-z>',lambda e:self.undo());root.protocol('WM_DELETE_WINDOW',self.close)
         root.bind('<Control-Return>',lambda e:self.complete())
+        for key in ('n', '1', '2', '3', 'Delete'):
+            root.bind('<KeyPress-' + key + '>', self.shortcut)
         def scan():
             try:self.queue.scan();self.scan_result=True
             except Exception as exc:self.scan_result=str(exc)
@@ -74,17 +79,16 @@ class ImprovementWindow:
                 if current and result['job'].token==(current['sha256'],self.revision):
                     if result.get('error'):self.status.set('再解析できません：'+result['error'])
                     else:
-                        self.queue.change()
-                        self.queue.objects=[{'id':__import__('uuid').uuid4().hex[:12],
-                                             'polygon':c.contour.reshape(-1,2).tolist(),'origin':'model',
-                                             'visibility':'unknown','review_status':'unreviewed'} for c in result['candidates']]
-                        self.queue.original=__import__('copy').deepcopy(self.queue.objects)
-                        self.queue.baseline_available=True
-                        self.queue.save(False);self.refresh();self.status.set('自動候補を表示しました。見逃し・誤検出を直してください。')
-                if self.pending_auto:self.pending_auto=False;self.analyze()
+                        self.queue.reset_predictions(result['candidates'])
+                        self.selected = None
+                        self.refresh()
+                        self.status.set('頭数に含めた候補を表示しました。見逃し・誤検出を直してください。')
+                pending, self.pending_auto = self.pending_auto, None
+                if current and pending == (current['sha256'], self.revision):
+                    self.analyze()
         self.root.after(80,self.poll)
     def advance(self):
-        self.points=[];self.selected=None;self.replace_index=None;self.revision+=1
+        self.points=[];self.selected=None;self.replace_index=None;self.revision+=1;self.drawing=False
         try:image=self.queue.next()
         except Exception as exc:self.status.set('画像を開けません：'+str(exc));return
         self.refresh()
@@ -101,18 +105,59 @@ class ImprovementWindow:
             label = f'{original}（{stage}齢）' if stage else '自動（齢不明）'
             self.age.configure(state='readonly', values=[label, '1齢', '2齢', '3齢', '4齢', '5齢', '不明・混在'])
             self.age.current(self.age_options.index(override) if override in self.age_options else 0)
-            self.status.set(f'{self.queue.position+1}/{len(self.queue.items)}　{self.queue.current["title"]}　修正後は「完了して次へ」')
+            hint = '完了済み。変更する場合は再度完了してください。' if self.queue.completed else '画像全体を確認して「完了して次へ」'
+            self.status.set(f'{self.queue.position+1}/{len(self.queue.items)}　{self.queue.current["title"]}　{hint}')
             if not self.queue.objects and not self.queue.loaded_draft:self.analyze()
     def change_instar(self, event=None):
         if self.queue.current is not None and self.age.current() >= 0:
             self.queue.set_instar(self.age_options[self.age.current()])
+            self.canvas.focus_set()
+
+    def focus_next(self, start=None):
+        if self.queue.current is None or getattr(self, 'drawing', False):
+            return
+        if start is None:
+            start = 0 if self.selected is None else self.selected + 1
+        self.selected = self.queue.next_unreviewed(start)
+        self.refresh()
+        if self.selected is None:
+            self.status.set('未確認の自動候補はありません。画像全体の見逃しを確認してから完了してください。')
+            return
+        polygon = np.asarray(self.queue.objects[self.selected]['polygon'])
+        center = (polygon.min(axis=0) + polygon.max(axis=0)) / 2 * self.scale
+        for coord, span, extent, move in (
+            (center[0], self.canvas.winfo_width(), self.queue.image.shape[1], self.canvas.xview_moveto),
+            (center[1], self.canvas.winfo_height(), self.queue.image.shape[0], self.canvas.yview_moveto),
+        ):
+            move(max(0., coord - span / 2) / max(1., extent * self.scale))
+        self.canvas.focus_set()
+
+    def shortcut(self, event):
+        if (event.widget == self.age or event.state & 0xC or self.queue.current is None
+                or getattr(self, 'drawing', False)):
+            return
+        if event.keysym == 'n':
+            self.focus_next()
+        elif self.selected is not None:
+            start = self.selected
+            if event.keysym == 'Delete':
+                self.delete()
+            else:
+                self.visibility({'1':'full', '2':'partial', '3':'unknown'}[event.keysym])
+                start += 1
+            self.focus_next(start)
+        return 'break'
 
     def refresh(self):
+        remaining = sum(obj['review_status']=='unreviewed' for obj in self.queue.objects)
+        self.remaining.set(f'次の未確認候補（残り {remaining} 件）')
         self.list.delete(0,'end')
         for i,obj in enumerate(self.queue.objects):
             flag={'full':'全身','partial':'部分','unknown':'不明'}[obj['visibility']]
             self.list.insert('end',f'{i+1:02d} {flag}　'+('自動候補' if obj['review_status']=='unreviewed' else '修正済み'))
-        if self.selected is not None and self.selected<len(self.queue.objects):self.list.selection_set(self.selected)
+        if self.selected is not None and self.selected<len(self.queue.objects):
+            self.list.selection_set(self.selected)
+            self.list.see(self.selected)
         self.render()
     def render(self):
         self.canvas.delete('all')
@@ -144,6 +189,7 @@ class ImprovementWindow:
         index=self.selected;self.begin();self.replace_index=index
     def click(self,event):
         if self.queue.current is None:return
+        self.canvas.focus_set()
         x,y=self.canvas.canvasx(event.x)/self.scale,self.canvas.canvasy(event.y)/self.scale;h,w=self.queue.image.shape[:2]
         if not (0<=x<w and 0<=y<h):return
         if getattr(self,'drawing',False):self.points.append([x,y]);self.render();return
@@ -176,7 +222,7 @@ class ImprovementWindow:
     def skip(self):self.cancel();self.advance()
     def previous(self):
         if self.queue.position<=0:return
-        if self.queue.current is not None:self.queue.save(False)
+        self.queue.keep_progress()
         self.queue.current=None;self.queue.position-=2;self.cancel();self.advance()
     def analyze(self):
         if self.queue.current is None:return
@@ -185,7 +231,9 @@ class ImprovementWindow:
         from ai_measurement import AIWorker,AIJob
         from measurement import Settings
         if self.worker is None:self.worker=AIWorker()
-        if self.worker.busy:self.pending_auto=True;return
+        if self.worker.busy:
+            self.pending_auto = (self.queue.current['sha256'], self.revision)
+            return
         self.worker.submit(AIJob(self.queue.image.copy(),None,Settings(),None,(self.queue.current['sha256'],self.revision),backend='instance'))
         self.status.set('この画像の候補を自動解析しています。先に修正した場合、遅れて届く候補は適用しません。')
     def export(self):
@@ -244,7 +292,7 @@ class ImprovementWindow:
         self.background(task)
 
     def close(self):
-        if self.queue.current is not None:self.queue.save(False)
+        self.queue.keep_progress()
         self.closed=True
         if self.worker:self.worker.close()
         def finish():

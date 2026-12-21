@@ -289,7 +289,7 @@ class LocalInstanceSegmenter:
         self.device='cuda' if torch.cuda.is_available() else 'cpu'
         self.model=load_detector(ensure_instance_model(model_path),self.device)
         self.model_sha256=MODEL_SHA256
-        self.metadata={'model_version':'DSRI instances + rotated body review v8',
+        self.metadata={'model_version':'DSRI instances + contrast and group review v9',
                        'inference_threshold':.35,'pretrained':True,'model_source':'YOLOv8-DSRI / AGPL-3.0',
                        'measurement_status':'automatic_estimate','stages':'1-5; hatchling validation pending'}
         self.metadata['body_width_method']=WIDTH_METHOD
@@ -486,8 +486,29 @@ class LocalInstanceSegmenter:
 
         return self.confirm_rotated_masks(inverted, seeds, existing, 'dark_body_recheck')
 
-    def recheck_local_contrast(self, view, probability, existing):
-        """Last resort for a zero count. Look for dark bodies narrower than the background filter."""
+    def supplement_dark_group(self, view, probability, candidates):
+        # Two dark animals establish the presence of a group. The additional
+        # search cannot promote a food/rim hold or duplicate any review region.
+        protected = []
+        dark = 0
+        for c in candidates:
+            region = contour_region(c)
+            protected.append(region)
+            if not c.counted:
+                continue
+            x, y = region['offset']
+            h, w = region['mask'].shape
+            if max(h, w) > .22 * min(view.shape[:2]):
+                continue
+            values = cv2.cvtColor(view[y:y+h, x:x+w], cv2.COLOR_BGR2GRAY)
+            if np.median(values[region['mask'] > 0]) < 110:
+                dark += 1
+        if dark < 2:
+            return [], 0
+        return self.recheck_local_contrast(view, probability, protected, supplement=True)
+
+    def recheck_local_contrast(self, view, probability, existing, *, supplement=False):
+        """Look for small dark larvae, with stronger local evidence in mixed scenes."""
         gray = cv2.cvtColor(view, cv2.COLOR_BGR2GRAY)
         saturation = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)[:, :, 1]
         short = min(gray.shape)
@@ -506,6 +527,9 @@ class LocalInstanceSegmenter:
                 return [], 0
             source = 2 * green - blue
             size = round(short / 40) | 1
+        if supplement:
+            # A narrower background filter suppresses broad shadows and food.
+            size = round(short / 31) | 1
         # Bound the cost of the elliptical filter for high-resolution stills.
         size = min(size, 51)
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
@@ -515,17 +539,35 @@ class LocalInstanceSegmenter:
         enhanced = cv2.normalize(contrast, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
         image = cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
         seeds = []
-        for proposal in self.predict(image, 960, .8):
+        threshold = .6 if supplement else .8
+        for proposal in self.predict(image, 960, threshold):
             mask = proposal['mask']
             x, y = proposal['offset']
             h, w = mask.shape
             if max(w, h) > .22 * short or not mask.any():
                 continue
             body = mask > 0
-            if np.median(gray[y:y+h, x:x+w][body]) >= 90:
+            level = np.median(gray[y:y+h, x:x+w][body])
+            if supplement:
+                if (level >= 110 or np.median(probability[y:y+h, x:x+w][body]) < .8
+                        or max(w,h) < .04 * short):
+                    continue
+                pad = size // 2
+                x0, y0 = max(0, x-pad), max(0, y-pad)
+                patch = gray[y0:y+h+pad, x0:x+w+pad]
+                local = np.zeros_like(patch)
+                local[y-y0:y-y0+h, x-x0:x-x0+w] = body
+                ring = cv2.dilate(local, kernel) > local
+                if not ring.any() or np.median(patch[ring]) - level < (40 if neutral else 20):
+                    continue
+                rect = cv2.minAreaRect(cv2.findNonZero(mask.astype(np.uint8)))
+                width, length = sorted(rect[1])
+                if width <= 0 or length < (3. if neutral else 2.5) * width:
+                    continue
+            elif level >= 90:
                 continue
             if neutral:
-                if (np.median(saturation[y:y+h, x:x+w][body]) >= 55
+                if (np.median(saturation[y:y+h, x:x+w][body]) >= (65 if supplement else 55)
                         or np.median(probability[y:y+h, x:x+w][body]) < .8):
                     continue
             else:
@@ -552,10 +594,10 @@ class LocalInstanceSegmenter:
         if not seeds:
             return [], 1
         added, calls = self.confirm_rotated_masks(image, seeds, existing, 'local_contrast_recheck',
-                                               confidence=.8, min_iou=.85)
+                                               confidence=threshold, min_iou=.85 if neutral or not supplement else .8)
         # The texture model is unreliable on leaves. Require a second
         # separate body with its own rotated confirmation on that background.
-        if not neutral and len(added) < 2:
+        if not neutral and not supplement and len(added) < 2:
             return [], calls
         return added, calls
 
@@ -670,6 +712,80 @@ class LocalInstanceSegmenter:
                 accepted.append(seed)
                 break
         return len(accepted), 2
+
+    def recheck_dense_groups(self, view, candidates):
+        """Compare wide views at different scales when many animals share a frame."""
+        if sum(c.counted for c in candidates) < 5:
+            return 0, 0
+        height, width = view.shape[:2]
+        short = min(height, width)
+        regions = [(c, contour_region(c)) for c in candidates]
+        lab = cv2.cvtColor(view, cv2.COLOR_BGR2LAB)
+        lab[:, :, 0] = cv2.createCLAHE(clipLimit=2., tileGridSize=(8, 8)).apply(lab[:, :, 0])
+        enhanced = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+        proposals = []
+        for source, size, rotate in ((view, 416, False), (view, 512, True),
+                                     (enhanced, 640, False), (enhanced, 640, True)):
+            image = cv2.rotate(source, cv2.ROTATE_90_CLOCKWISE) if rotate else source
+            for p in self.predict(image, size, .6):
+                if rotate:
+                    _, top, right, _ = p['box']
+                    p = dict(mask=np.rot90(p['mask']), offset=(top, height-right), score=p['score'])
+                mask = p['mask']
+                x, y = p['offset']
+                h, w = mask.shape
+                if max(w, h) < .1 * short or not mask.any():
+                    continue
+                minor, major = sorted(cv2.minAreaRect(cv2.findNonZero(mask.astype(np.uint8)))[1])
+                if minor < .015 * short or major < 2.15 * minor:
+                    continue
+                colors = cv2.cvtColor(view[y:y+h, x:x+w], cv2.COLOR_BGR2HSV)[mask > 0]
+                if np.median(colors[:, 1]) >= 85 or np.median(colors[:, 2]) < 85:
+                    continue
+                proposals.append((rotate, p, int(np.count_nonzero(mask))))
+
+        confirmed = 0
+        for rotated, seed, area in sorted(proposals, key=lambda item: -item[1]['score']):
+            if seed['score'] < .8:
+                break
+            review = None
+            for prior, region in regions:
+                common = intersection(seed, region)
+                other_area = np.count_nonzero(region['mask'])
+                if common <= .25 * min(area, other_area):
+                    continue
+                if (review is not None or prior.counted or prior.reason != 'low_confidence'
+                        or prior.length_px is not None or prior.visible_length_px is not None
+                        or prior.width_px is not None or prior.visible_width_px is not None
+                        or common < .5 * (area + other_area - common)):
+                    break
+                review = prior
+            else:
+                # A new frame-edge proposal can be a tray wall or an overlay.
+                # Only promote one already seen in the original search.
+                x, y = seed['offset']
+                h, w = seed['mask'].shape
+                if review is None and min(x, y, width-x-w, height-y-h) < 6:
+                    continue
+                for turn, other, other_area in proposals:
+                    if turn == rotated:
+                        continue
+                    common = intersection(seed, other)
+                    if common < .7 * (area + other_area - common):
+                        continue
+                    body = contour_candidate(seed['mask'], seed['offset'], reason='dense_group_recheck')
+                    body.counted = True
+                    body.count_reason = body.reason
+                    body.confidence = min(seed['score'], other['score'])
+                    if review is None:
+                        candidates.append(body)
+                    else:
+                        candidates[next(i for i, c in enumerate(candidates) if c is review)] = body
+                    regions = [(c, region) for c, region in regions if c is not review]
+                    regions.append((body, seed))
+                    confirmed += 1
+                    break
+        return confirmed, 4
 
     def confirm_crowded_outlines(self, view, candidates, cache):
         """Promote isolated review contours agreed on in two additional views."""
@@ -914,7 +1030,8 @@ class LocalInstanceSegmenter:
                         'measurement_status':'automatic_estimate','detected_count':0,
                         'measurable_count':0,'confidence_threshold':.35,'inference_views':0,
                         'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85,
-                                            'local_contrast_each_view':.8},
+                                            'local_contrast_each_view':.8, 'dark_group_each_view':.6, 'dark_group_peak':.75,
+                                            'dense_group_each_view':.6, 'dense_group_peak':.8},
                         'visible_segment_count':0,
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
                         'thin_recheck_seeds':0,'thin_recheck_views':0,'thin_recheck_matches':0,
@@ -924,6 +1041,8 @@ class LocalInstanceSegmenter:
                         'contour_recheck_views':0,'contour_replacements':0,
                         'edge_texture_views':0,'edge_texture_matches':0,
                         'local_contrast_views':0,'local_contrast_matches':0,
+                        'dense_group_matches':0, 'dense_group_views':0,
+                        'dark_group_matches':0,'dark_group_views':0,
                         'possible_feed_fragments':0,'possible_coin_rims':0,'dark_recheck_views':0,'dark_recheck_matches':0,
                         'tile_edge_review_regions':0,'tile_edge_recheck_views':0,'tile_edge_recheck_matches':0,
                         **assign_instance_ids([])}
@@ -1037,6 +1156,10 @@ class LocalInstanceSegmenter:
         group = self.recheck_vetoed_group(view, vetoed, candidates, rotations)
         candidates.extend(group)
         group_views = len(rotations) - reused_rotations - extra_rotations
+        supplement, supplement_views = self.supplement_dark_group(view, probability, candidates) if small else ([], 0)
+        candidates.extend(supplement)
+        dense, dense_views = (0, 0) if small else self.recheck_dense_groups(view, candidates)
+        views += dense_views + supplement_views
         views += checked + dark_views + contrast_views + swap_views + extra_rotations + group_views
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
@@ -1048,7 +1171,8 @@ class LocalInstanceSegmenter:
                         'measurable_count':sum(c.length_px is not None for c in candidates),
                         'confidence_threshold':.35,'inference_views':views,
                         'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85,
-                                            'local_contrast_each_view':.8},
+                                            'local_contrast_each_view':.8, 'dark_group_each_view':.6, 'dark_group_peak':.75,
+                                            'dense_group_each_view':.6, 'dense_group_peak':.8},
                         'visible_segment_count':visible_segment_count(candidates),
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
                         'rotated_body_matches':sum(c.count_reason == 'rotated_body_recheck' for c in candidates),'rotated_body_extra_views':extra_rotations,
@@ -1057,6 +1181,8 @@ class LocalInstanceSegmenter:
                         'contour_recheck_views':swap_views,'contour_replacements':swaps,
                         'edge_texture_views':edge_views,'edge_texture_matches':len(recovered),
                         'local_contrast_views':contrast_views,'local_contrast_matches':len(contrast),
+                        'dense_group_matches':dense, 'dense_group_views':dense_views,
+                        'dark_group_matches':len(supplement),'dark_group_views':supplement_views,
                         'possible_feed_fragments':feed_holds,'possible_coin_rims':rim_holds,'dark_recheck_views':dark_views,'dark_recheck_matches':len(dark),
                         'tile_edge_review_regions':len(edge_reviews)-confirmed,
                         'tile_edge_recheck_views':checked,'tile_edge_recheck_matches':confirmed,

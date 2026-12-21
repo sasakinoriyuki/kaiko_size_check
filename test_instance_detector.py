@@ -392,6 +392,68 @@ class InstanceTests(unittest.TestCase):
         self.assertIsNone(body.width_px)
         self.assertFalse(engine.confirm_crowded_outlines(view, [body], cache))
 
+    def test_dense_group_needs_consensus_no_measurement_and_no_duplicates(self):
+        from instance_geometry import contour_candidate
+        from measurement import Candidate
+
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        view = np.full((320, 640, 3), 170, np.uint8)
+        mask = np.ones((16, 90), np.uint8)
+        group = [Candidate(np.int32([[40,y],[130,y],[130,y+16],[40,y+16]]), None, None,
+                           'overlap', counted=True) for y in range(20, 221, 50)]
+        seed = dict(offset=(260, 130), mask=mask, score=.85)
+        check = dict(box=(174,260,190,350), mask=np.rot90(mask, 3), score=.8)
+        checks = []
+        engine.predict = lambda image, *_: [seed] if image.shape == view.shape else checks
+        self.assertEqual(engine.recheck_dense_groups(view, group[:4]), (0, 0))
+        self.assertEqual(engine.recheck_dense_groups(view, group), (0, 4))
+        checks.append(check)
+        hold = contour_candidate(mask, seed['offset'], reason='possible_coin_rim')
+        group.append(hold)
+        self.assertEqual(engine.recheck_dense_groups(view, group), (0, 4))
+        hold.reason = 'low_confidence'
+        self.assertEqual(engine.recheck_dense_groups(view, group), (1, 4))
+        self.assertEqual(len(group), 6)
+        self.assertTrue(group[-1].counted)
+        self.assertEqual(group[-1].reason, 'dense_group_recheck')
+        self.assertIsNone(group[-1].length_px)
+        self.assertIsNone(group[-1].width_px)
+        self.assertEqual(engine.recheck_dense_groups(view, group), (0, 4))
+        del group[-1]
+        view[130:146,260:350] = (10, 100, 150)
+        self.assertEqual(engine.recheck_dense_groups(view, group), (0, 4))
+        view[:] = 170
+        self.assertEqual(engine.recheck_dense_groups(view, group), (1, 4))
+
+    def test_dark_supplement_requires_an_existing_group_and_contrast(self):
+        from instance_geometry import contour_candidate
+
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        mask = np.zeros((18, 80), np.uint8)
+        cv2.line(mask, (9,9), (70,9), 1, 12)
+        view = np.full((420, 640, 3), 180, np.uint8)
+        group = []
+        for x in (60,200,360):
+            view[140:158,x:x+80][mask>0] = 65
+            c = contour_candidate(mask, (x,140))
+            c.counted = True
+            group.append(c)
+        probability = np.full(view.shape[:2], .9, np.float32)
+        seed = dict(offset=(360,140), mask=mask, score=.68)
+        check = dict(box=(262,360,280,440), mask=np.rot90(mask, 3), score=.69)
+        engine.predict = lambda image, *_: [seed] if image.shape == view.shape else [check]
+        self.assertEqual(engine.supplement_dark_group(view, probability, group[:1]), ([], 0))
+        self.assertEqual(engine.supplement_dark_group(view, probability, group[:2]), ([], 2))
+        check['score'] = .8
+        self.assertEqual(engine.supplement_dark_group(view, probability, group), ([], 2))
+        self.assertEqual(engine.supplement_dark_group(view, probability * 0, group[:2]), ([], 1))
+        added, calls = engine.supplement_dark_group(view, probability, group[:2])
+        self.assertEqual((len(added), calls), (1, 2))
+        self.assertTrue(added[0].counted)
+        self.assertIsNone(added[0].length_px)
+        view[100:196,300:500] = 75
+        self.assertEqual(engine.supplement_dark_group(view, probability, group[:2]), ([], 1))
+
     def test_large_body_recheck_does_not_duplicate_or_measure(self):
         engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
         view = np.full((360, 600, 3), 170, np.uint8)

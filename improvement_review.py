@@ -72,6 +72,8 @@ def predictions(info,shape):
     model=info.get('model_info') or {}
     for p in model.get('instances',[]):
         try:
+            if not isinstance(p, dict) or p.get('counted') is False:
+                continue
             points=np.asarray(p['contour_source_xy'],dtype=float).reshape(-1,2)-offset
             if len(points)<3 or not np.isfinite(points).all():continue
             mask=np.zeros((h,w),np.uint8);cv2.fillPoly(mask,[np.rint(points).astype(np.int32)],1)
@@ -88,7 +90,7 @@ def predictions(info,shape):
 class ReviewQueue:
     def __init__(self,data):
         self.data=Path(data).resolve();self.folder=self.data/'improvement';self.folder.mkdir(parents=True,exist_ok=True)
-        self.items=[];self.position=-1;self.current=None;self.objects=[];self.rejected=[];self.history=[];self.errors=[]
+        self.items=[];self.position=-1;self.current=None;self.completed=False;self.objects=[];self.rejected=[];self.history=[];self.errors=[]
     def record_path(self,digest):return self.folder/'reviews'/(digest+'.json')
     def scan(self):
         found={}
@@ -110,8 +112,14 @@ class ReviewQueue:
                 except (OSError,ValueError,KeyError,RuntimeError,BadZipFile,cv2.error) as exc:self.errors.append(str(exc))
         self.items=sorted(found.values(),key=lambda r:(r['priority']!=0,r['title'],r['sha256']))
         return self.items
+    def keep_progress(self):
+        # Reopening a completed frame just to inspect it must not withdraw
+        # the existing training example. Actual edits still save a draft.
+        if self.current is not None and not self.completed:
+            self.save(False)
+
     def next(self):
-        if self.current is not None:self.save(False)
+        self.keep_progress()
         self.position+=1;self.history=[]
         if self.position>=len(self.items):self.current=None;self.objects=[];return None
         self.current=self.items[self.position];raw,self.image,self.info=read_source(self.current['path'])
@@ -129,7 +137,9 @@ class ReviewQueue:
         self.original=record.get('original_predictions',predictions(self.info,self.image.shape)) if path.is_file() else copy.deepcopy(self.objects)
         self.baseline_available=(record.get('baseline_available',bool(self.original)) if path.is_file() else
                                  isinstance((self.info.get('model_info') or {}).get('instances'),list))
-        self.save(False);return self.image
+        self.completed = self.loaded_draft and record.get('status') == 'completed'
+        self.keep_progress()
+        return self.image
     def set_instar(self, value):
         if self.current is None:
             raise ValueError('画像を選択してください。')
@@ -142,7 +152,36 @@ class ReviewQueue:
             collection['instar_override'] = value
         self.save(False)
 
-    def change(self):self.history.append(copy.deepcopy((self.objects,self.rejected)))
+    def change(self):
+        # original is immutable between analyses. Keep that reference for
+        # undo so it always describes the same predictions as the edits.
+        self.history.append((copy.deepcopy(self.objects), copy.deepcopy(self.rejected),
+                             self.original, self.baseline_available))
+
+    def reset_predictions(self, candidates):
+        objects = []
+        for c in candidates:
+            if not c.counted:
+                continue
+            polygon = c.contour.reshape(-1, 2)
+            if len(polygon) < 3 or cv2.contourArea(polygon.astype(np.float32)) < 1:
+                continue
+            objects.append({'id': uuid.uuid4().hex[:12], 'polygon': polygon.tolist(),
+                            'origin': 'model', 'visibility': 'unknown', 'review_status': 'unreviewed'})
+        self.change()
+        self.objects = objects
+        self.original = copy.deepcopy(objects)
+        self.rejected = []
+        self.baseline_available = True
+        self.save(False)
+
+    def next_unreviewed(self, start=0):
+        for offset in range(len(self.objects)):
+            i = (start + offset) % len(self.objects)
+            if self.objects[i]['review_status'] == 'unreviewed':
+                return i
+        return None
+
     def add(self,points,visibility='unknown'):
         p=np.asarray(points,dtype=float).reshape(-1,2)
         if len(p)<3 or not np.isfinite(p).all():raise ValueError('輪郭を3点以上で囲んでください。')
@@ -160,7 +199,9 @@ class ReviewQueue:
         if value not in {'full','partial','unknown'}:raise ValueError('全身／部分／不明から選んでください。')
         self.change();self.objects[index]['visibility']=value;self.objects[index]['review_status']='edited';self.save(False)
     def undo(self):
-        if self.history:self.objects,self.rejected=self.history.pop();self.save(False)
+        if self.history:
+            self.objects, self.rejected, self.original, self.baseline_available = self.history.pop()
+            self.save(False)
     def save(self,completed=False):
         if self.current is None:return
         record={'schema':1,'source_sha256':self.current['sha256'],'source_zip':self.current['path'],
@@ -174,6 +215,7 @@ class ReviewQueue:
         if completed:
             for obj in record['objects']:obj['review_status']='human_confirmed'
         atomic(self.record_path(self.current['sha256']),record)
+        self.completed = completed
     def complete(self):
         self.save(True);self.current=None;return self.next()
     def export(self,max_bytes=24*1024**2):

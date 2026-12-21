@@ -125,11 +125,21 @@ def run(installed_root,expected_version,rounds=3,coin_trial=False):
             assert callable(train_and_compare) and callable(compare_detectors)
             review.age.current(2)
             review.change_instar()
+            review.focus_next()
+            assert review.selected == 0
+            review.shortcut(SimpleNamespace(keysym='2', widget=review.canvas, state=0))
+            assert review.selected is None and review.queue.objects[0]['visibility'] == 'partial'
+            assert review.queue.next_unreviewed() is None
+            review.undo()
+            assert review.queue.next_unreviewed() == 0
         review.selected=0;review.delete();review.undo();assert len(review.queue.objects)==1
         review.begin();review.points=[[60,40],[90,40],[90,60]];review.finish_polygon()
         assert len(review.queue.objects)==2
         review.complete();assert review.queue.position==1
         if coin_trial:
+            review.previous()
+            assert review.queue.completed and review.age.current() == 2
+            review.skip()
             assert review.age.current()==0
             review.age.current(2)
             review.change_instar()

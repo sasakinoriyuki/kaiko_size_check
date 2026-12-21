@@ -32,6 +32,70 @@ class ImprovementTests(unittest.TestCase):
             for value in (True,0,6,'5'):
                 with self.assertRaises(ValueError):q.set_instar(value)
 
+    def test_revisiting_without_edit_preserves_completed_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            fixture(d, 'a')
+            fixture(d, 'b', 110)
+            q = ReviewQueue(d)
+            q.scan()
+            q.next()
+            saved = q.record_path(q.current['sha256'])
+            q.complete()
+            before = saved.read_bytes()
+            q.position = -1
+            q.next()
+            self.assertTrue(q.completed)
+            q.keep_progress()
+            self.assertEqual(saved.read_bytes(), before)
+            q.visibility(0, 'partial')
+            self.assertFalse(q.completed)
+            self.assertEqual(json.loads(saved.read_bytes())['status'], 'draft')
+
+    def test_reanalysis_does_not_keep_old_negatives_and_undo_restores_baseline(self):
+        from measurement import Candidate
+        with tempfile.TemporaryDirectory() as d:
+            fixture(d, 'a')
+            q = ReviewQueue(d)
+            q.scan()
+            q.next()
+            prior = q.original
+            q.delete(0)
+            polygon = np.int32([[50,10],[80,10],[80,35],[50,35]])
+            q.reset_predictions([Candidate(polygon,None,None,'ok',counted=True),
+                                 Candidate(polygon,None,None,'low_confidence')])
+            self.assertFalse(q.rejected)
+            self.assertEqual(len(q.original), 1)
+            self.assertEqual(q.original[0]['polygon'], polygon.tolist())
+            self.assertEqual(q.next_unreviewed(), 0)
+            q.undo()
+            self.assertFalse(q.objects)
+            self.assertEqual(q.original, prior)
+            self.assertEqual(len(q.rejected), 1)
+            q.undo()
+            self.assertEqual(q.objects, prior)
+
+    def test_review_navigation_skips_edited_contours_and_wraps(self):
+        with tempfile.TemporaryDirectory() as d:
+            fixture(d, 'a')
+            q = ReviewQueue(d)
+            q.scan()
+            q.next()
+            q.add([[5, 10], [10, 17], [5, 17]])
+            self.assertEqual(q.next_unreviewed(1), 0)
+            q.visibility(0, 'unknown')
+            self.assertIsNone(q.next_unreviewed())
+            q.delete(1)
+            q.delete(0)
+            self.assertIsNone(q.next_unreviewed())
+
+    def test_explicitly_uncounted_predictions_do_not_become_review_labels(self):
+        points = [[10, 10], [20, 20], [30, 10]]
+        info = {'model_info': {'instances': [
+            {'contour_source_xy': points, 'counted': False},
+            {'contour_source_xy': points, 'counted': True},
+        ]}}
+        self.assertEqual(len(predictions(info, (80, 120, 3))), 1)
+
     def test_duplicate_images_have_one_queue_item_and_latest_predictions(self):
         with tempfile.TemporaryDirectory() as d:
             fixture(d,'a');fixture(d,'b');q=ReviewQueue(d);q.scan();self.assertEqual(len(q.items),1)

@@ -55,6 +55,16 @@ class ReviewLearningTests(unittest.TestCase):
             early, late = f'date:202611{age:02}', f'date:202611{age + 10:02}'
             self.assertEqual((later[early], later[late]), ('train', 'validation'))
             self.assertEqual({from_scratch[early], from_scratch[late]}, {'train', 'validation'})
+    def test_livestream_dates_remain_together_across_upload_and_recording_days(self):
+        from review_learning import source_keys
+        record = {'collection': {'upload_date': '20261002', 'recording_date': '2026-10-01',
+                                 'video_title': '２０２６／０９／３０  20260931'}}
+        related = {'collection': {'video_id': 'bbbbbbbbbbb', 'video_title': '20261001'}}
+        self.assertEqual(source_keys(record), {'date:20261002','date:20261001','date:20260930'})
+        groups, _ = assign_splits([{'record':record}, {'record':related}],
+                                  {'keys': {'date:20261002':'train', 'video:bbbbbbbbbbb':'validation'}})
+        self.assertEqual(set(groups.values()), {'quarantine'})
+
     def test_historical_split_conflicts_are_quarantined(self):
         data=[{'record':{'collection':{'video_id':'aaaaaaaaaaa','upload_date':'20260101'}}}]
         g,r=assign_splits(data,{'keys':{'video:aaaaaaaaaaa':'train','date:20260101':'validation'}})

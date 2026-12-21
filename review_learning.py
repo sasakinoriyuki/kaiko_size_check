@@ -4,6 +4,7 @@ No predictions become training labels without explicit review completion.
 No candidate model is installed or uploaded by this module.
 """
 import copy
+from datetime import date
 import hashlib
 import io
 import json
@@ -135,10 +136,16 @@ def source_keys(record):
         url=urlparse(str(c.get('video_url','')))
         video=url.path.strip('/') if url.hostname=='youtu.be' else parse_qs(url.query).get('v',[''])[0]
     if re.fullmatch(r'[A-Za-z0-9_-]{11}',str(video)):keys.add('video:'+video)
-    date=str(c.get('upload_date') or c.get('recording_date') or '')
-    if not re.fullmatch(r'20\d{6}',date):
-        match=re.search(r'(?<!\d)(20\d{6})(?!\d)',str(c.get('video_title','')));date=match[1] if match else ''
-    if date:keys.add('date:'+date)
+    # A livestream can span midnight. Keep the recording, upload and
+    # title dates together, even when archives use different separators.
+    for field in ('recording_date', 'upload_date', 'video_title'):
+        value = unicodedata.normalize('NFKC', str(c.get(field, '')))
+        for year, month, day in re.findall(r'(?<!\d)(20\d{2})[-/.年]?(\d{2})[-/.月]?(\d{2})(?!\d)', value):
+            try:
+                stamp = date(int(year), int(month), int(day))
+            except ValueError:
+                continue
+            keys.add(stamp.strftime('date:%Y%m%d'))
     return keys or {'unknown_source'}
 
 
