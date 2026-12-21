@@ -138,6 +138,25 @@ class ApplicationTests(unittest.TestCase):
         centered[:, :220] = blank[:, :220]
         self.assertIsNone(find_coin_rim(centered, (225, 130)))
 
+    def test_native_resolution_recovers_small_coin_and_holds_missing_rim(self):
+        from coin_scale import CoinReference, coin_pattern
+
+        # A small rim can shrink below the minimum size in the initial search.
+        frame = np.full((1800, 2300, 3), 170, np.uint8)
+        center = (1200, 880)
+        cv2.circle(frame, center, 27, (220, 220, 220), -1, lineType=cv2.LINE_AA)
+        cv2.circle(frame, (1210, 870), 9, (248, 248, 248), -1, lineType=cv2.LINE_AA)
+        rim = find_coin_rim(frame, (1203, 879))
+        self.assertIsNotNone(rim)
+        self.assertAlmostEqual(rim.x, center[0], delta=1)
+        self.assertAlmostEqual(rim.y, center[1], delta=1)
+        self.assertAlmostEqual(rim.radius, 27, delta=1.5)
+        reference = CoinReference(rim, coin_pattern(frame, rim))
+        self.assertTrue(reference.is_visible(frame))
+        frame[:, :1199] = 170
+        self.assertIsNone(find_coin_rim(frame, center))
+        self.assertFalse(reference.is_visible(frame))
+
     def test_large_coin_keeps_outer_rim_inside_search_range(self):
         image = np.full((280, 340, 3), 90, np.uint8)
         center = (170, 140)

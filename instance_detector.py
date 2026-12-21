@@ -671,6 +671,46 @@ class LocalInstanceSegmenter:
                 break
         return len(accepted), 2
 
+    def confirm_crowded_outlines(self, view, candidates, cache):
+        """Promote isolated review contours agreed on in two additional views."""
+        regions = [(c, contour_region(c)) for c in candidates]
+        confirmed = 0
+        for c, region in regions:
+            if (c.counted or c.reason != 'low_confidence' or c.length_px is not None
+                    or c.visible_length_px is not None or c.width_px is not None):
+                continue
+            x, y = region['offset']
+            mask = region['mask']
+            h, w = mask.shape
+            if max(w, h) < .1 * min(view.shape[:2]):
+                continue
+            short, long = sorted(cv2.minAreaRect(c.contour.astype(np.float32))[1])
+            if short <= 0 or long < 1.9 * short:
+                continue
+            area = np.count_nonzero(mask)
+            if any(intersection(region, other) > .15 * min(area, np.count_nonzero(other['mask']))
+                   for prior, other in regions if c is not prior):
+                continue
+            hsv = cv2.cvtColor(view[y:y+h, x:x+w], cv2.COLOR_BGR2HSV)[mask > 0]
+            if np.median(hsv[:, 1]) >= 85 or np.median(hsv[:, 2]) < 85:
+                continue
+            scores = []
+            for turn in (1, 2):
+                best = (0., 0.)
+                for other in self.rotated_proposals(view, turn, cache):
+                    common = intersection(region, other)
+                    union = area + np.count_nonzero(other['mask']) - common
+                    best = max(best, (common / union, other['score']))
+                if best[0] < .72:
+                    break
+                scores.append(best[1])
+            if len(scores) == 2 and max(scores) >= .75:
+                c.counted = True
+                c.reason = c.count_reason = 'rotated_body_recheck'
+                c.confidence = min(scores)
+                confirmed += 1
+        return confirmed
+
     def recheck_vetoed_group(self, view, seeds, candidates, cache):
         """A colour cast can suppress a whole group in the texture model.
 
@@ -991,6 +1031,8 @@ class LocalInstanceSegmenter:
         reused_rotations = len(rotations)
         rotated = self.recover_rotated_bodies(view, candidates, probability, rotations) if small else []
         candidates.extend(rotated)
+        if not small:
+            self.confirm_crowded_outlines(view, candidates, rotations)
         extra_rotations = len(rotations) - reused_rotations
         group = self.recheck_vetoed_group(view, vetoed, candidates, rotations)
         candidates.extend(group)

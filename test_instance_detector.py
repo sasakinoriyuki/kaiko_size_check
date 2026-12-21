@@ -367,6 +367,31 @@ class InstanceTests(unittest.TestCase):
         self.assertIsNone(crumb.visible_width_px)
         self.assertFalse(crumb.counted)
 
+    def test_crowded_outline_must_be_isolated_and_confirmed_in_both_turns(self):
+        from instance_geometry import contour_candidate
+
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        view = np.full((240, 480, 3), 170, np.uint8)
+        mask = np.ones((32, 122), np.uint8)
+        body = contour_candidate(mask, (120, 88))
+        seed = dict(mask=mask, offset=(120, 88), score=.79)
+        cache = {1: [seed], 2: []}
+        self.assertFalse(engine.confirm_crowded_outlines(view, [body], cache))
+        self.assertFalse(body.counted)
+        cache[2] = [dict(seed, score=.61)]
+        neighbor = contour_candidate(mask, (130, 90))
+        neighbor.counted = True
+        self.assertFalse(engine.confirm_crowded_outlines(view, [body, neighbor], cache))
+        body.reason = 'possible_coin_rim'
+        self.assertFalse(engine.confirm_crowded_outlines(view, [body], cache))
+        body.reason = 'low_confidence'
+        self.assertEqual(engine.confirm_crowded_outlines(view, [body], cache), 1)
+        self.assertTrue(body.counted)
+        self.assertEqual(body.count_reason, 'rotated_body_recheck')
+        self.assertIsNone(body.length_px)
+        self.assertIsNone(body.width_px)
+        self.assertFalse(engine.confirm_crowded_outlines(view, [body], cache))
+
     def test_large_body_recheck_does_not_duplicate_or_measure(self):
         engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
         view = np.full((360, 600, 3), 170, np.uint8)

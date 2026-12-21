@@ -91,6 +91,31 @@ def circular_outline(contour, point, shape):
     return CoinRim(x, y, radius)
 
 
+def native_rim(frame, point):
+    """Recover a small bright rim lost to downsampling or a joined shadow."""
+    px, py = point
+    half = 160
+    left, top = max(0, round(px) - half), max(0, round(py) - half)
+    patch = frame[top:round(py) + half, left:round(px) + half]
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    click = (px - left, py - top)
+    kernel = np.ones((3, 3), np.uint8)
+    candidates = []
+    for sigma in (1., 1.1, 1.35, 1.5, 1.7):
+        blurred = cv2.GaussianBlur(gray, (0, 0), sigma)
+        edges = cv2.Canny(blurred, 10, 35)
+        for binary in (edges, cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)):
+            contours, _ = cv2.findContours(binary, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+            for contour in contours:
+                rim = circular_outline(contour, click, gray.shape)
+                if rim is not None:
+                    candidates.append(rim)
+    if not candidates:
+        return None
+    rim = max(candidates, key=lambda item: item.radius)
+    return CoinRim(rim.x + left, rim.y + top, rim.radius)
+
+
 def find_coin_rim(frame, point):
     """Suggest a rim. The operator confirms the denomination and the outline."""
     height, width = frame.shape[:2]
@@ -124,7 +149,7 @@ def find_coin_rim(frame, point):
                 if rim is not None:
                     candidates.append(rim)
     if not candidates:
-        return None
+        return native_rim(frame, point)
     # The inscription and inner rim can form closed circles too.
     outer = max(candidates, key=lambda item: item.radius)
     return CoinRim(outer.x / scale + left, outer.y / scale + top, outer.radius / scale)
