@@ -94,6 +94,27 @@ def tile_positions(extent,size):
     return result
 
 
+def strong_edge_seed(view, proposal, values):
+    """Screen texture-vetoed whole-frame masks before a rotated second pass."""
+    if proposal.get('source') != 'whole' or proposal['score'] < .9 or np.mean(values >= .5) < .35:
+        return False
+    h, w = view.shape[:2]
+    l, t, r, b = proposal['box']
+    horizontal = min(l, w-r) <= 3
+    vertical = min(t, h-b) <= 3
+    if horizontal == vertical:
+        return False
+    along, across = (r-l, b-t) if horizontal else (b-t, r-l)
+    mask = proposal['mask']
+    if not 2.5 * across <= along <= 12 * across or np.mean(mask > 0) < .45:
+        return False
+    geometry = measure_mask(mask, (l, t), view.shape)
+    if geometry is None or geometry.reason != 'edge':
+        return False
+    hsv = cv2.cvtColor(view[t:b, l:r], cv2.COLOR_BGR2HSV)[mask > 0]
+    return np.median(hsv[:, 1]) < 45 and np.median(hsv[:, 2]) >= 125
+
+
 def hold_feed_fragments(view, candidates):
     """Move tiny, compact brown fragments to review without erasing their contours."""
     counted = [c for c in candidates if c.counted]
@@ -443,7 +464,7 @@ class LocalInstanceSegmenter:
         if not seeds:
             return [], 1
 
-        return self.confirm_dark_masks(inverted, seeds, existing, 'dark_body_recheck')
+        return self.confirm_rotated_masks(inverted, seeds, existing, 'dark_body_recheck')
 
     def recheck_local_contrast(self, view, probability, existing):
         """Last resort for a zero count. Look for dark bodies narrower than the background filter."""
@@ -510,7 +531,7 @@ class LocalInstanceSegmenter:
 
         if not seeds:
             return [], 1
-        added, calls = self.confirm_dark_masks(image, seeds, existing, 'local_contrast_recheck',
+        added, calls = self.confirm_rotated_masks(image, seeds, existing, 'local_contrast_recheck',
                                                confidence=.8, min_iou=.85)
         # The texture model is unreliable on leaves. Require a second
         # separate body with its own rotated confirmation on that background.
@@ -518,7 +539,7 @@ class LocalInstanceSegmenter:
             return [], calls
         return added, calls
 
-    def confirm_dark_masks(self, image, seeds, existing, reason, confidence=.6, min_iou=.75):
+    def confirm_rotated_masks(self, image, seeds, existing, reason, confidence=.6, min_iou=.75):
         rotated = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
         confirmations = []
         for proposal in self.predict(rotated, 960, confidence):
@@ -562,6 +583,7 @@ class LocalInstanceSegmenter:
                         'visible_segment_count':0,
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
                         'thin_recheck_seeds':0,'thin_recheck_views':0,'thin_recheck_matches':0,
+                        'edge_texture_views':0,'edge_texture_matches':0,
                         'local_contrast_views':0,'local_contrast_matches':0,
                         'possible_feed_fragments':0,'possible_coin_rims':0,'dark_recheck_views':0,'dark_recheck_matches':0,
                         'tile_edge_review_regions':0,'tile_edge_recheck_views':0,'tile_edge_recheck_matches':0,
@@ -574,6 +596,7 @@ class LocalInstanceSegmenter:
         detailed=getattr(settings,'ai_search','standard')=='fine'
         views=1
         clipped=[]
+        edge_seeds=[]
         if small or detailed or max(view.shape[:2])>1152:
             side=(384 if detailed else 512) if small else (896 if detailed else 1152)
             search=neutral_boost(view) if small else view
@@ -613,6 +636,7 @@ class LocalInstanceSegmenter:
                 x,y=p['offset'];h,w=p['mask'].shape
                 values=probability[y:y+h,x:x+w][p['mask']>0]
                 if len(values) and np.median(values)>=.5:guarded.append(p)
+                elif len(values) and strong_edge_seed(view, p, values):edge_seeds.append(p)
             proposals=guarded
         filtered=merge_views(proposals,view.shape)
         candidates=measure_proposals(filtered,view.shape,merged=True)
@@ -639,6 +663,12 @@ class LocalInstanceSegmenter:
             confirmed += 1
             protected.append(mask)
             candidates.append(candidate)
+        recovered, edge_views = [], 0
+        if edge_seeds:
+            recovered, edge_views = self.confirm_rotated_masks(
+                view, edge_seeds, protected, 'edge_texture_recheck', confidence=.9, min_iou=.9)
+            candidates.extend(recovered)
+            views += edge_views
         dark, dark_views = self.recheck_dark_bodies(view, probability, protected) if small else ([], 0)
         candidates.extend(dark)
         contrast, contrast_views = [], 0
@@ -660,6 +690,7 @@ class LocalInstanceSegmenter:
                                             'local_contrast_each_view':.8},
                         'visible_segment_count':visible_segment_count(candidates),
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
+                        'edge_texture_views':edge_views,'edge_texture_matches':len(recovered),
                         'local_contrast_views':contrast_views,'local_contrast_matches':len(contrast),
                         'possible_feed_fragments':feed_holds,'possible_coin_rims':rim_holds,'dark_recheck_views':dark_views,'dark_recheck_matches':len(dark),
                         'tile_edge_review_regions':len(edge_reviews)-confirmed,

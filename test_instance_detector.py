@@ -193,6 +193,44 @@ class InstanceTests(unittest.TestCase):
         view[150:164, 120:192][mask > 0] = 40
         self.assertEqual(engine.recheck_local_contrast(view, probability, []), ([], 1))
 
+    def test_strong_edge_veto_requires_rotation_and_never_measures(self):
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        engine.device = 'test'
+        engine.texture_model = object()
+        frame = np.full((360, 500, 3), (55, 90, 115), np.uint8)
+        frame[150:190, 340:480] = 180
+        roi = (20, 20, 480, 340)
+        prob = np.zeros((320, 460), np.float32)
+        prob[130:146, 320:] = .9
+        mask = np.ones((40, 140), np.uint8)
+        seed = dict(box=(320,130,460,170), offset=(320,130), score=.94, mask=mask, source='whole')
+        rotated = dict(box=(150,320,190,460), score=.93, mask=np.rot90(mask, 3))
+        confirmations = [rotated]
+
+        def predict(image, size=960, confidence=.35):
+            if confidence == .9:
+                self.assertEqual(image.shape[:2], (460, 320))
+                return confirmations
+            return [seed.copy()] if confidence == .35 else []
+
+        engine.predict = predict
+        with patch('silkworm_scratch.predict', return_value=prob):
+            cs, _ = engine.analyze(frame, Settings(), roi)
+            body, = cs
+            self.assertTrue(body.counted)
+            self.assertEqual(body.reason, 'edge_texture_recheck')
+            self.assertEqual(cv2.boundingRect(body.contour.astype(np.int32)), (340,150,140,40))
+            self.assertIsNone(body.length_px)
+            self.assertIsNone(body.width_px)
+            self.assertEqual(engine.last_info['edge_texture_matches'], 1)
+            confirmations.clear()
+            self.assertEqual(engine.analyze(frame, Settings(), roi)[0], [])
+            self.assertEqual(engine.last_info['edge_texture_matches'], 0)
+            confirmations.append(rotated)
+            prob.fill(0)
+            self.assertEqual(engine.analyze(frame, Settings(), roi)[0], [])
+            self.assertEqual(engine.last_info['edge_texture_views'], 0)
+
     def test_feed_review_preserves_small_larvae_and_measurements(self):
         from instance_detector import hold_feed_fragments
         from measurement import Candidate
