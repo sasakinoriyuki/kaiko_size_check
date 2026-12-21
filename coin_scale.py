@@ -47,7 +47,7 @@ class CoinReference:
             return False
         rim = self.rim
         x, y = round(rim.x), round(rim.y)
-        margin = round(1.35 * rim.radius)
+        margin = max(160, round(1.35 * rim.radius))
         left, top = max(0, x - margin), max(0, y - margin)
         crop = frame[top:y + margin + 1, left:x + margin + 1]
         candidate = find_coin_rim(crop, (rim.x - left, rim.y - top))
@@ -91,6 +91,44 @@ def circular_outline(contour, point, shape):
     return CoinRim(x, y, radius)
 
 
+def radial_rim(gray, click):
+    """Fit the edge of a small coin when nearby edges break a closed contour."""
+    if min(gray.shape) < 48:
+        return None
+    smooth = cv2.GaussianBlur(gray, (5, 5), 1.3)
+    circles = cv2.HoughCircles(smooth, cv2.HOUGH_GRADIENT, 1, 16, param1=45, param2=30,
+                               minRadius=20, maxRadius=min(120, min(gray.shape) // 2))
+    if circles is None:
+        return None
+    theta = np.arange(180) * (2 * np.pi / 180)
+    rays = np.column_stack((np.cos(theta), np.sin(theta))).astype(np.float32)
+    for x, y, radius in sorted(circles[0], key=lambda c: -c[2]):
+        if np.hypot(x - click[0], y - click[1]) > .27 * radius:
+            continue
+        spread = max(4, round(radius * .12))
+        if min(x, y, gray.shape[1]-x, gray.shape[0]-y) <= radius + spread:
+            continue
+        lengths = radius + np.arange(-spread, spread+1, dtype=np.float32)
+        coords = (rays[:, None] * lengths[None, :, None]) + np.float32([x, y])
+        values = cv2.remap(smooth, coords, None, cv2.INTER_LINEAR).astype(np.float32)
+        gradient = values[:, 4:] - values[:, :-4]
+        # Adjacent shadows sometimes reverse the strongest edge. Require a
+        # common inside/outside polarity over nearly the entire circumference.
+        rows = np.arange(len(rays))
+        strongest = np.argmax(np.abs(gradient), axis=1)
+        direction = np.sign(np.median(gradient[rows, strongest]))
+        steps = np.argmax(direction * gradient, axis=1)
+        good = direction * gradient[rows, steps] >= 12
+        if good.mean() < .94 or good.reshape(36, 5).any(axis=1).sum() < 35:
+            continue
+        points = coords[rows, steps+2][good]
+        outline = points.reshape(-1, 1, 2)
+        rim = circular_outline(outline, click, gray.shape)
+        if rim is not None:
+            return rim
+    return None
+
+
 def native_rim(frame, point):
     """Recover a small bright rim lost to downsampling or a joined shadow."""
     px, py = point
@@ -110,9 +148,9 @@ def native_rim(frame, point):
                 rim = circular_outline(contour, click, gray.shape)
                 if rim is not None:
                     candidates.append(rim)
-    if not candidates:
+    rim = max(candidates, key=lambda item: item.radius) if candidates else radial_rim(gray, click)
+    if rim is None:
         return None
-    rim = max(candidates, key=lambda item: item.radius)
     return CoinRim(rim.x + left, rim.y + top, rim.radius)
 
 

@@ -157,6 +157,34 @@ class ApplicationTests(unittest.TestCase):
         self.assertIsNone(find_coin_rim(frame, center))
         self.assertFalse(reference.is_visible(frame))
 
+    def test_radial_rim_follows_contact_but_rejects_occlusion_and_false_circles(self):
+        from coin_scale import radial_rim
+
+        gray = np.full((320, 320), 177, np.uint8)
+        center = (160, 160)
+        cv2.circle(gray, center, 56, 85, -1, cv2.LINE_AA)
+        cv2.circle(gray, (233, 160), 18, 85, -1, cv2.LINE_AA)
+        # Even a plausible proposal needs independent edge and contrast support.
+        proposal = np.float32([[[160, 160, 56]]])
+        with patch('coin_scale.cv2.HoughCircles', return_value=proposal):
+            rim = radial_rim(gray, center)
+            self.assertIsNotNone(rim)
+            self.assertAlmostEqual(rim.radius, 56, delta=1.5)
+            self.assertIsNone(radial_rim(gray, (200, 160)))
+            gray[:140] = 177
+            self.assertIsNone(radial_rim(gray, center))
+            self.assertIsNone(radial_rim(np.full_like(gray, 177), center))
+
+    def test_small_coin_reference_rejects_changed_inscription(self):
+        from coin_scale import CoinReference, coin_pattern
+
+        frame = coin_frame(42)
+        rim = find_coin_rim(frame, (125, 145))
+        self.assertIsNotNone(rim)
+        reference = CoinReference(rim, coin_pattern(frame, rim))
+        self.assertTrue(reference.is_visible(frame))
+        self.assertFalse(reference.is_visible(coin_frame(42, '5')))
+
     def test_large_coin_keeps_outer_rim_inside_search_range(self):
         image = np.full((280, 340, 3), 90, np.uint8)
         center = (170, 140)
