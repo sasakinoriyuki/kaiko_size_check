@@ -1076,7 +1076,7 @@ class App:
             )
             self.result.set(prefix + f"頭数推定 {counts['estimated_count']} 頭（画面内）\n頭数の要確認 {counts['uncertain_regions']} 候補\n全長推定 {counts['measured_count']} 匹分\n全長保留 {counts['unmeasured_count']} 頭（可視部 {partials} 頭）\n全長平均 {mean}\n最小〜最大 {span}\n{size_scale}")
             self.items.delete(0,'end')
-            reasons={'low_confidence':'検出の確信度不足','edge':'画面端','fragmented':'輪郭の欠け','branch':'輪郭の分岐','loop':'輪郭の重なり','overlap':'個体の重なり','overlap_at_end':'頭尾の重なり','shape':'形状確認','short':'小さすぎる','outside_mask':'中心線の確認','rechecked_body':'拡大再確認・頭尾は未確認','dark_body_recheck':'明暗反転で再確認・頭尾は未確認','local_contrast_recheck':'周囲との明暗差で再確認・頭尾は未確認','edge_texture_recheck':'画面端で再確認・全身が見えません','possible_coin_rim':'硬貨の縁の可能性'}
+            reasons={'low_confidence':'検出の確信度不足','edge':'画面端','fragmented':'輪郭の欠け','branch':'輪郭の分岐','loop':'輪郭の重なり','overlap':'個体の重なり','overlap_at_end':'頭尾の重なり','shape':'形状確認','short':'小さすぎる','outside_mask':'中心線の確認','rechecked_body':'拡大再確認・頭尾は未確認','dark_body_recheck':'明暗反転で再確認・頭尾は未確認','local_contrast_recheck':'周囲との明暗差で再確認・頭尾は未確認','edge_texture_recheck':'画面端で再確認・全身が見えません','rotated_contour_recheck':'重なった輪郭を再確認・頭尾は未確認','possible_coin_rim':'硬貨の縁の可能性'}
             for c in self.candidates:
                 if not c.counted:continue
                 label=f'{c.instance_id:02d}' if c.instance_id is not None else '—'

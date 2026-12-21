@@ -231,6 +231,35 @@ class InstanceTests(unittest.TestCase):
             self.assertEqual(engine.analyze(frame, Settings(), roi)[0], [])
             self.assertEqual(engine.last_info['edge_texture_views'], 0)
 
+    def test_competing_contours_swap_only_with_two_confirmations(self):
+        from measurement import Candidate
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        view = np.full((300, 400, 3), 150, np.uint8)
+        prior = Candidate(np.int32([[60,70],[119,70],[119,129],[60,129]]),
+                          None, None, 'fragmented', counted=True, confidence=.75)
+        body = Candidate(np.int32([[100,90],[219,90],[219,119],[100,119]]),
+                         None, None, 'low_confidence', counted=False, confidence=.55)
+        args = (view, [prior, body])
+        first = [dict(box=(180,100,210,220), mask=np.ones((120,30), np.uint8), score=.53)]
+        second = [dict(box=(180,180,300,210), mask=np.ones((30,120), np.uint8), score=.68)]
+        engine.predict = lambda image, *_: first if image.shape[0] == 400 else second
+        prior.visible_length_px = 30
+        self.assertEqual(engine.recheck_competing_contours(*args), (0, 0))
+        prior.visible_length_px = None
+        first.append(dict(box=(170,60,230,120), mask=np.ones((60,60), np.uint8), score=.72))
+        self.assertEqual(engine.recheck_competing_contours(*args), (0, 1))
+        first.pop()
+        second[0]['score'] = .55
+        self.assertEqual(engine.recheck_competing_contours(*args), (0, 2))
+        self.assertTrue(prior.counted)
+        self.assertFalse(body.counted)
+        second[0]['score'] = .68
+        self.assertEqual(engine.recheck_competing_contours(*args), (1, 2))
+        self.assertFalse(prior.counted)
+        self.assertTrue(body.counted)
+        self.assertIsNone(body.length_px)
+        self.assertEqual(body.count_reason, 'rotated_contour_recheck')
+
     def test_feed_review_preserves_small_larvae_and_measurements(self):
         from instance_detector import hold_feed_fragments
         from measurement import Candidate

@@ -570,6 +570,76 @@ class LocalInstanceSegmenter:
                 break
         return added, 2
 
+    def recheck_competing_contours(self, view, candidates):
+        """Resolve one ambiguous overlap without adding a head or inferring length."""
+        def raster(c):
+            pts = c.contour.astype(np.int32)
+            x, y, w, h = cv2.boundingRect(pts)
+            mask = np.zeros((h, w), np.uint8)
+            cv2.fillPoly(mask, [pts - np.int32([x, y])], 1)
+            return dict(mask=mask, offset=(x, y))
+
+        def unmeasured(c):
+            return c.length_px is None and c.visible_length_px is None and c.width_px is None
+
+        fragments = [c for c in candidates if c.counted and c.reason == 'fragmented'
+                     and unmeasured(c) and .6 <= c.confidence < .8]
+        if not fragments:
+            return 0, 0
+        pairs = []
+        for other in candidates:
+            if (other.counted or other.reason != 'low_confidence' or not unmeasured(other)
+                    or not .5 <= other.confidence < .6):
+                continue
+            x, y, w, h = cv2.boundingRect(other.contour.astype(np.int32))
+            if max(w, h) < 2 * min(w, h):
+                continue
+            body = raster(other)
+            hsv = cv2.cvtColor(view[y:y+h, x:x+w], cv2.COLOR_BGR2HSV)
+            if np.median(hsv[:, :, 1][body['mask'] > 0]) >= 45:
+                continue
+            overlaps = []
+            for c in candidates:
+                if not c.counted:
+                    continue
+                region = raster(c)
+                common = intersection(body, region)
+                if common >= .15 * min(np.count_nonzero(body['mask']), np.count_nonzero(region['mask'])):
+                    overlaps.append((c, region))
+            if len(overlaps) == 1 and any(overlaps[0][0] is f for f in fragments):
+                pairs.append((*overlaps[0], other, body))
+        if len(pairs) != 1:
+            return 0, 0
+        prior, fragment, alternate, body = pairs[0]
+
+        def agreement(a, b):
+            common = intersection(a, b)
+            return common / (np.count_nonzero(a['mask']) + np.count_nonzero(b['mask']) - common)
+
+        height, width = view.shape[:2]
+        matches = []
+        for turn in (1, 2):
+            rotated = np.ascontiguousarray(np.rot90(view, -turn))
+            best = (0., 0.)
+            for p in self.predict(rotated, 960, .5):
+                _, top, right, bottom = p['box']
+                offset = (top, height-right) if turn == 1 else (width-right, height-bottom)
+                placed = dict(offset=offset, mask=np.rot90(p['mask'], turn))
+                # A second plausible body must stay available for inspection.
+                if p['score'] >= .6 and agreement(placed, fragment) >= .5:
+                    return 0, turn
+                best = max(best, (agreement(placed, body), p['score']))
+            if best[0] < .55:
+                return 0, turn
+            matches.append(best)
+        if max(iou for iou, _ in matches) < .75 or max(score for _, score in matches) < .6:
+            return 0, 2
+        prior.counted = False
+        prior.count_reason = 'competing_fragment'
+        alternate.counted = True
+        alternate.reason = alternate.count_reason = 'rotated_contour_recheck'
+        return 1, 2
+
     def analyze(self,frame,settings,roi=None):
         settings.validate()
         effective=roi or automatic_camera_roi(frame)
@@ -583,6 +653,7 @@ class LocalInstanceSegmenter:
                         'visible_segment_count':0,
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
                         'thin_recheck_seeds':0,'thin_recheck_views':0,'thin_recheck_matches':0,
+                        'contour_recheck_views':0,'contour_replacements':0,
                         'edge_texture_views':0,'edge_texture_matches':0,
                         'local_contrast_views':0,'local_contrast_matches':0,
                         'possible_feed_fragments':0,'possible_coin_rims':0,'dark_recheck_views':0,'dark_recheck_matches':0,
@@ -676,7 +747,8 @@ class LocalInstanceSegmenter:
             contrast, contrast_views = self.recheck_local_contrast(view, probability, protected)
             candidates.extend(contrast)
         feed_holds = hold_feed_fragments(view, candidates)
-        views += checked + dark_views + contrast_views
+        swaps, swap_views = self.recheck_competing_contours(view, candidates)
+        views += checked + dark_views + contrast_views + swap_views
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
             if c.path is not None:c.path=c.path+np.asarray(offset)
@@ -690,6 +762,7 @@ class LocalInstanceSegmenter:
                                             'local_contrast_each_view':.8},
                         'visible_segment_count':visible_segment_count(candidates),
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
+                        'contour_recheck_views':swap_views,'contour_replacements':swaps,
                         'edge_texture_views':edge_views,'edge_texture_matches':len(recovered),
                         'local_contrast_views':contrast_views,'local_contrast_matches':len(contrast),
                         'possible_feed_fragments':feed_holds,'possible_coin_rims':rim_holds,'dark_recheck_views':dark_views,'dark_recheck_matches':len(dark),
