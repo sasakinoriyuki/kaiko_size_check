@@ -710,12 +710,13 @@ class LocalInstanceSegmenter:
         alternate.reason = alternate.count_reason = 'rotated_contour_recheck'
         return 1, 2
 
-    def analyze(self,frame,settings,roi=None):
+    def analyze(self,frame,settings,roi=None,*,adaptive_tiles=False):
+        """Opt in to scaled small-body tiles for offline comparisons only."""
         settings.validate()
         effective=roi or automatic_camera_roi(frame)
         # Empty/dark inputs must not inherit the preceding frame's headcount,
         # measurements or recheck evidence in GUI ZIPs and archive CSVs.
-        self.last_info={'effective_roi':list(effective),'small_body_search':False,
+        self.last_info={'effective_roi':list(effective),'small_body_search':False,'tile_side_px':None,
                         'measurement_status':'automatic_estimate','detected_count':0,
                         'measurable_count':0,'confidence_threshold':.35,'inference_views':0,
                         'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85,
@@ -737,10 +738,14 @@ class LocalInstanceSegmenter:
         small=len(proposals)<8 or (sizes and np.median(sizes)<150)
         detailed=getattr(settings,'ai_search','standard')=='fine'
         views=1
+        side=None
         clipped=[]
         edge_seeds=[]
         if small or detailed or max(view.shape[:2])>1152:
             side=(384 if detailed else 512) if small else (896 if detailed else 1152)
+            if adaptive_tiles and small and not detailed:
+                # Match the original capture scale, independent of sidebar cropping.
+                side = min(512, max(320, round(frame.shape[1] / 5)))
             search=neutral_boost(view) if small else view
             for y in tile_positions(view.shape[0],side):
                 for x in tile_positions(view.shape[1],side):
@@ -828,7 +833,7 @@ class LocalInstanceSegmenter:
             if c.path is not None:c.path=c.path+np.asarray(offset)
             if c.visible_path is not None:c.visible_path=c.visible_path+np.asarray(offset)
         counts=assign_instance_ids(candidates)
-        self.last_info={'effective_roi':list(effective),'small_body_search':bool(small),
+        self.last_info={'effective_roi':list(effective),'small_body_search':bool(small),'tile_side_px':side,
                         'measurement_status':'automatic_estimate','detected_count':len(candidates),
                         'measurable_count':sum(c.length_px is not None for c in candidates),
                         'confidence_threshold':.35,'inference_views':views,

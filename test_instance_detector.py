@@ -302,6 +302,30 @@ class InstanceTests(unittest.TestCase):
         self.assertFalse(engine.recover_rotated_bodies(frame, [existing], probability, cache))
         self.assertEqual(len(calls), 2)
 
+    def test_scaled_tiles_are_opt_in_and_use_capture_width(self):
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        engine.device = 'test'
+        engine.texture_model = object()
+        sizes = []
+        def predict(image, *args):
+            if args and args[0] == 640:
+                sizes.append(image.shape[1])
+            return []
+        engine.predict = predict
+        roi = (0, 0, 720, 540)
+        with patch('silkworm_scratch.predict', return_value=np.zeros((540, 720))):
+            for width, mode, options, expected in [
+                    (2175, 'standard', {}, 512),
+                    (2175, 'standard', dict(adaptive_tiles=True), 435),
+                    (1000, 'standard', dict(adaptive_tiles=True), 320),
+                    (3200, 'standard', dict(adaptive_tiles=True), 512),
+                    (2175, 'fine', dict(adaptive_tiles=True), 384)]:
+                sizes.clear()
+                frame = np.full((540, width, 3), 150, np.uint8)
+                engine.analyze(frame, Settings(ai_search=mode), roi, **options)
+                self.assertEqual(set(sizes), {expected})
+                self.assertEqual(engine.last_info['tile_side_px'], expected)
+
     def test_feed_review_preserves_small_larvae_and_measurements(self):
         from instance_detector import hold_feed_fragments
         from measurement import Candidate
