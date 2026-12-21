@@ -76,6 +76,66 @@ class InstanceTests(unittest.TestCase):
             self.assertEqual(engine.last_info[key],0,key)
         self.assertEqual(engine.last_info['effective_roi'],[0,0,320,240])
 
+    def test_dark_recheck_uses_rotated_evidence_and_source_coordinates(self):
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        engine.device = 'test'
+        engine.texture_model = object()
+        frame = np.full((440, 580, 3), 175, np.uint8)
+        roi = (50, 20, 550, 420)
+        mask = np.zeros((18, 80), np.uint8)
+        cv2.line(mask, (8, 9), (71, 9), 1, 10)
+        frame[130:148, 170:250][mask > 0] = 75
+        original = {'mask': mask, 'score': .86, 'offset': (120, 110),
+                    'box': (120, 110, 200, 128)}
+        rotated = {'mask': np.rot90(mask, 3), 'score': .72, 'offset': (272, 120),
+                   'box': (272, 120, 290, 200)}
+        probability = np.ones((400, 500), np.float32)
+
+        def predict(image, size=960, confidence=.35):
+            if confidence != .6:
+                return []
+            if image.shape[:2] == (500, 400):
+                self.assertEqual(image[150, 280, 0], 180)
+                return [rotated]
+            self.assertEqual(image[120, 150, 0], 180)
+            return [original, original]
+
+        engine.predict = predict
+        with patch('silkworm_scratch.predict', return_value=probability):
+            candidates, _ = engine.analyze(frame, Settings(), roi)
+        self.assertEqual(engine.last_info['dark_recheck_views'], 2)
+        self.assertEqual(engine.last_info['dark_recheck_matches'], 1)
+        self.assertEqual(engine.last_info['estimated_count'], 1)
+        body, = candidates
+        self.assertEqual(body.count_reason, 'dark_body_recheck')
+        self.assertIsNone(body.length_px)
+        self.assertIsNone(body.width_px)
+        self.assertEqual(cv2.boundingRect(body.contour.astype(np.int32))[:2], (173, 134))
+
+        view = frame[20:420, 50:550]
+        self.assertEqual(engine.recheck_dark_bodies(view, probability, [original])[0], [])
+        self.assertEqual(engine.recheck_dark_bodies(view, probability * 0, []), ([], 1))
+        engine.predict = lambda *args: [original]
+        self.assertEqual(engine.recheck_dark_bodies(view, probability, []), ([], 2))
+        self.assertEqual(engine.recheck_dark_bodies(255 - view, probability, []), ([], 0))
+
+    def test_clipped_silver_rim_only_holds_fragment_tracing_arc(self):
+        from instance_detector import hold_rim_fragments
+        from measurement import Candidate
+        frame = np.full((320, 480, 3), (46, 165, 188), np.uint8)
+        cv2.circle(frame, (150, 87), 100, (180, 185, 184), -1)
+        arc = cv2.ellipse2Poly((150, 87), (94, 94), 0, 120, 210, 2)
+        fragment = Candidate(arc, None, None, 'fragmented', counted=True)
+        nearby = Candidate(arc[:5], None, None, 'fragmented', counted=True)
+        outside = Candidate(arc + [190, 0], None, None, 'fragmented', counted=True)
+        complete = Candidate(arc, arc, 146., 'ok', counted=True)
+        candidates = [fragment, nearby, outside, complete]
+        self.assertEqual(hold_rim_fragments(frame, candidates), 1)
+        self.assertFalse(fragment.counted)
+        self.assertEqual(fragment.reason, 'possible_coin_rim')
+        self.assertTrue(all(c.counted for c in candidates[1:]))
+        self.assertEqual(complete.length_px, 146.)
+
     def test_recheck_seeds_reject_round_fragmented_and_too_large_objects(self):
         thin=np.zeros((80,70),np.uint8);cv2.line(thin,(10,10),(60,70),1,9)
         round_mask=np.zeros((80,80),np.uint8);cv2.circle(round_mask,(40,40),25,1,-1)

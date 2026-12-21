@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from ai_measurement import content_view
-from instance_geometry import merge_views, measure_proposals, intersection, counting_evidence, contour_candidate
+from instance_geometry import measure_mask, merge_views, measure_proposals, intersection, counting_evidence, contour_candidate
 from instance_counting import assign_instance_ids
 from visible_measurement import estimate_visible_segments,visible_segment_count
 from body_dimensions import populate_body_widths,WIDTH_METHOD
@@ -92,6 +92,41 @@ def tile_positions(extent,size):
     result=list(range(0,extent-size+1,max(1,int(size*.75))))
     if result[-1]!=extent-size:result.append(extent-size)
     return result
+
+
+def hold_rim_fragments(view, candidates):
+    """Keep broken detections tracing a silver disc's rim available for review."""
+    fragments = [c for c in candidates if c.counted and c.reason == 'fragmented']
+    if not fragments:
+        return 0
+    hsv = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)
+    silver = ((hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 100)).astype(np.uint8)
+    outlines, _ = cv2.findContours(silver, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    held = 0
+    for outline in outlines:
+        if len(outline) < 80:
+            continue
+        center, radius = cv2.minEnclosingCircle(outline)
+        if radius < 24 or cv2.contourArea(outline) < .85 * np.pi * radius**2:
+            continue
+        # A partially cropped rim can still form a long circular arc.
+        distances = np.linalg.norm(outline[:, 0] - center, axis=1)
+        if np.mean(np.abs(distances - radius) < .06 * radius) < .65:
+            continue
+        for candidate in fragments:
+            if not candidate.counted:
+                continue
+            offsets = candidate.contour.reshape(-1, 2) - center
+            distances = np.linalg.norm(offsets, axis=1)
+            if np.mean((distances > .75 * radius) & (distances < 1.05 * radius)) < .95:
+                continue
+            # Require a substantial arc, so a small body near the coin survives.
+            if np.max(np.ptp(offsets, axis=0)) < .65 * radius or np.median(distances) < .8 * radius:
+                continue
+            candidate.counted = False
+            candidate.reason = candidate.count_reason = 'possible_coin_rim'
+            held += 1
+    return held
 
 
 def review_clipped_tiles(view, clipped, existing, tile_size):
@@ -184,7 +219,7 @@ class LocalInstanceSegmenter:
         self.device='cuda' if torch.cuda.is_available() else 'cpu'
         self.model=load_detector(ensure_instance_model(model_path),self.device)
         self.model_sha256=MODEL_SHA256
-        self.metadata={'model_version':'DSRI instances + body dimensions v6',
+        self.metadata={'model_version':'DSRI instances + dark body recheck v7',
                        'inference_threshold':.35,'pretrained':True,'model_source':'YOLOv8-DSRI / AGPL-3.0',
                        'measurement_status':'automatic_estimate','stages':'1-5; hatchling validation pending'}
         self.metadata['body_width_method']=WIDTH_METHOD
@@ -353,6 +388,62 @@ class LocalInstanceSegmenter:
         candidate.count_reason = 'tile_edge_recheck'
         return candidate, first, calls
 
+    def recheck_dark_bodies(self, view, probability, existing):
+        """Look for small dark larvae on light, neutral surfaces."""
+        gray = cv2.cvtColor(view, cv2.COLOR_BGR2GRAY)
+        saturation = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)[:, :, 1]
+        if np.mean((gray >= 120) & (saturation < 55)) < .5 or not np.any(gray < 110):
+            return [], 0
+
+        inverted = cv2.cvtColor(255 - gray, cv2.COLOR_GRAY2BGR)
+        seeds = []
+        for proposal in self.predict(inverted, 960, .6):
+            mask = proposal['mask']
+            x, y = proposal['offset']
+            h, w = mask.shape
+            if max(w, h) > .22 * min(gray.shape) or not mask.any():
+                continue
+            body = mask > 0
+            if (np.median(gray[y:y+h, x:x+w][body]) >= 110
+                    or np.median(saturation[y:y+h, x:x+w][body]) >= 55
+                    or np.median(probability[y:y+h, x:x+w][body]) < .8):
+                continue
+            geometry = measure_mask(mask, (x, y), view.shape, minimum_aspect=4.)
+            if geometry is not None and geometry.length_px is not None:
+                seeds.append(proposal)
+        if not seeds:
+            return [], 1
+
+        rotated = cv2.rotate(inverted, cv2.ROTATE_90_CLOCKWISE)
+        confirmations = []
+        for proposal in self.predict(rotated, 960, .6):
+            _, y, right, _ = proposal['box']
+            confirmations.append({'mask': np.rot90(proposal['mask']),
+                                  'offset': (y, view.shape[0] - right), 'score': proposal['score']})
+
+        # Shadows and food can look like larvae after inversion. Keep only
+        # stable masks, and never infer head or tail from the inverted image.
+        added = []
+        protected = list(existing)
+        for seed in seeds:
+            area = np.count_nonzero(seed['mask'])
+            if any(intersection(seed, p) > .25 * min(area, np.count_nonzero(p['mask']))
+                   for p in protected):
+                continue
+            for other in confirmations:
+                common = intersection(seed, other)
+                union = area + np.count_nonzero(other['mask']) - common
+                if common < .75 * union or max(seed['score'], other['score']) < .75:
+                    continue
+                candidate = contour_candidate(seed['mask'], seed['offset'], reason='dark_body_recheck')
+                candidate.confidence = min(seed['score'], other['score'])
+                candidate.counted = True
+                candidate.count_reason = 'dark_body_recheck'
+                added.append(candidate)
+                protected.append(seed)
+                break
+        return added, 2
+
     def analyze(self,frame,settings,roi=None):
         settings.validate()
         effective=roi or automatic_camera_roi(frame)
@@ -365,6 +456,7 @@ class LocalInstanceSegmenter:
                         'visible_segment_count':0,
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
                         'thin_recheck_seeds':0,'thin_recheck_views':0,'thin_recheck_matches':0,
+                        'possible_coin_rims':0,'dark_recheck_views':0,'dark_recheck_matches':0,
                         'tile_edge_review_regions':0,'tile_edge_recheck_views':0,'tile_edge_recheck_matches':0,
                         **assign_instance_ids([])}
         view,offset=content_view(frame,effective)
@@ -424,6 +516,7 @@ class LocalInstanceSegmenter:
             if extras:
                 filtered=merge_views(proposals+extras,view.shape)
                 candidates=measure_proposals(filtered,view.shape,merged=True)
+        rim_holds = hold_rim_fragments(view, candidates)
         estimate_visible_segments(filtered,candidates)
         populate_body_widths(candidates,view.shape)
         edge_reviews = review_clipped_tiles(view, clipped, filtered, side) if clipped else []
@@ -439,7 +532,9 @@ class LocalInstanceSegmenter:
             confirmed += 1
             protected.append(mask)
             candidates.append(candidate)
-        views += checked
+        dark, dark_views = self.recheck_dark_bodies(view, probability, protected) if small else ([], 0)
+        candidates.extend(dark)
+        views += checked + dark_views
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
             if c.path is not None:c.path=c.path+np.asarray(offset)
@@ -452,6 +547,7 @@ class LocalInstanceSegmenter:
                         'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85},
                         'visible_segment_count':visible_segment_count(candidates),
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
+                        'possible_coin_rims':rim_holds,'dark_recheck_views':dark_views,'dark_recheck_matches':len(dark),
                         'tile_edge_review_regions':len(edge_reviews)-confirmed,
                         'tile_edge_recheck_views':checked,'tile_edge_recheck_matches':confirmed,
                         **recheck,
