@@ -260,6 +260,48 @@ class InstanceTests(unittest.TestCase):
         self.assertIsNone(body.length_px)
         self.assertEqual(body.count_reason, 'rotated_contour_recheck')
 
+    def test_rotated_recovery_shares_views_and_preserves_uncertain_regions(self):
+        from measurement import Candidate
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        frame = np.full((300, 500, 3), 145, np.uint8)
+        probability = np.ones((300, 500), np.float32)
+        existing = Candidate(np.int32([[15,60],[45,60],[45,80],[15,80]]),
+                             None, None, 'fragmented', counted=True)
+        mask = np.zeros((24, 140), np.uint8)
+        cv2.line(mask, (10,12), (129,12), 1, 16)
+        quarter = dict(box=(176,150,200,290), mask=np.rot90(mask, -1), score=.91)
+        half = dict(box=(210,176,350,200), mask=np.rot90(mask, 2), score=.86)
+        cache = {}
+        calls = []
+
+        def predict(image, *_):
+            calls.append(image.shape)
+            return [quarter, quarter] if image.shape[0] == 500 else [half]
+
+        engine.predict = predict
+        self.assertFalse(engine.recover_rotated_bodies(frame, [], probability, cache))
+        self.assertEqual(calls, [])
+        engine.rotated_proposals(frame, 1, cache)
+        bodies = engine.recover_rotated_bodies(frame, [existing], probability, cache)
+        body, = bodies
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(cv2.boundingRect(body.contour.astype(np.int32))[:2], (152,104))
+        self.assertTrue(body.counted)
+        self.assertIsNone(body.length_px)
+        self.assertIsNone(body.width_px)
+        self.assertEqual(body.count_reason, 'rotated_body_recheck')
+        body.counted = False
+        self.assertFalse(engine.recover_rotated_bodies(frame, [existing, body], probability, cache))
+        self.assertFalse(engine.recover_rotated_bodies(frame, [existing], probability * 0, cache))
+        self.assertFalse(body.counted)
+        body.reason = 'low_confidence'
+        self.assertFalse(engine.recover_rotated_bodies(frame, [existing, body], probability, cache))
+        self.assertTrue(body.counted)
+        self.assertEqual(body.reason, 'rotated_body_recheck')
+        cache[2][0]['offset'] = (180, 100)
+        self.assertFalse(engine.recover_rotated_bodies(frame, [existing], probability, cache))
+        self.assertEqual(len(calls), 2)
+
     def test_feed_review_preserves_small_larvae_and_measurements(self):
         from instance_detector import hold_feed_fragments
         from measurement import Candidate

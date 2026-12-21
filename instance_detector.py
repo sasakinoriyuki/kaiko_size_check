@@ -94,6 +94,13 @@ def tile_positions(extent,size):
     return result
 
 
+def contour_region(c):
+    pts = c.contour.astype(np.int32)
+    x, y, w, h = cv2.boundingRect(pts)
+    mask = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(mask, [pts - np.int32([x, y])], 1)
+    return dict(mask=mask, offset=(x, y))
+
 def strong_edge_seed(view, proposal, values):
     """Screen texture-vetoed whole-frame masks before a rotated second pass."""
     if proposal.get('source') != 'whole' or proposal['score'] < .9 or np.mean(values >= .5) < .35:
@@ -570,15 +577,83 @@ class LocalInstanceSegmenter:
                 break
         return added, 2
 
-    def recheck_competing_contours(self, view, candidates):
-        """Resolve one ambiguous overlap without adding a head or inferring length."""
-        def raster(c):
-            pts = c.contour.astype(np.int32)
-            x, y, w, h = cv2.boundingRect(pts)
-            mask = np.zeros((h, w), np.uint8)
-            cv2.fillPoly(mask, [pts - np.int32([x, y])], 1)
-            return dict(mask=mask, offset=(x, y))
+    def rotated_proposals(self, view, turn, cache):
+        """Share whole-image quarter/half turns within this frame only."""
+        if turn not in cache:
+            height, width = view.shape[:2]
+            rotated = np.ascontiguousarray(np.rot90(view, -turn))
+            placed = []
+            for p in self.predict(rotated, 960, .5):
+                _, top, right, bottom = p['box']
+                offset = (top, height-right) if turn == 1 else (width-right, height-bottom)
+                placed.append(dict(offset=offset, mask=np.rot90(p['mask'], turn), score=p['score']))
+            cache[turn] = placed
+        return cache[turn]
 
+    def recover_rotated_bodies(self, view, candidates, probability, cache):
+        """Look for distinct pale bodies in sparse scenes with broken outlines."""
+        counted = [c for c in candidates if c.counted]
+        if len(counted) >= 8 or not any(c.reason == 'fragmented' for c in counted):
+            return []
+        protected = [(c, contour_region(c)) for c in candidates]
+        added = []
+        for seed in self.rotated_proposals(view, 1, cache):
+            if seed['score'] < .75:
+                continue
+            mask = seed['mask']
+            area = np.count_nonzero(mask)
+            # A matching review outline can be promoted in place. Never
+            # duplicate a counted body or override a coin/feed hold.
+            overlaps = []
+            for prior, region in protected:
+                common = intersection(seed, region)
+                prior_area = np.count_nonzero(region['mask'])
+                if common > .15 * min(area, prior_area):
+                    overlaps.append((prior, common / (area + prior_area - common)))
+            if len(overlaps) > 1:
+                continue
+            review = None
+            if overlaps:
+                review, agreement = overlaps[0]
+                if review.counted or review.reason != 'low_confidence' or agreement < .8:
+                    continue
+            x, y = seed['offset']
+            h, w = mask.shape
+            body = mask > 0
+            hsv = cv2.cvtColor(view[y:y+h, x:x+w], cv2.COLOR_BGR2HSV)
+            if (np.median(hsv[:, :, 1][body]) >= 55
+                    or np.median(probability[y:y+h, x:x+w][body]) < .6):
+                continue
+            geometry = measure_mask(mask, (x, y), view.shape, minimum_aspect=4.)
+            if geometry is None or geometry.length_px is None:
+                continue
+            for other in self.rotated_proposals(view, 2, cache):
+                if other['score'] < .75 or seed['score'] + other['score'] < 1.6:
+                    continue
+                common = intersection(seed, other)
+                union = area + np.count_nonzero(other['mask']) - common
+                if common < .8 * union:
+                    continue
+                # Agreement supports a headcount only. The two masks can
+                # disagree on the endpoints even with high overlap.
+                candidate = contour_candidate(mask, (x, y), reason='rotated_body_recheck')
+                candidate.confidence = min(seed['score'], other['score'])
+                candidate.counted = True
+                candidate.count_reason = candidate.reason
+                if review is None:
+                    added.append(candidate)
+                    protected.append((candidate, seed))
+                else:
+                    review.counted = True
+                    review.reason = review.count_reason = candidate.reason
+                    review.confidence = candidate.confidence
+                break
+        return added
+
+    def recheck_competing_contours(self, view, candidates, cache=None):
+        """Resolve one ambiguous overlap without adding a head or inferring length."""
+        if cache is None:
+            cache = {}
         def unmeasured(c):
             return c.length_px is None and c.visible_length_px is None and c.width_px is None
 
@@ -594,7 +669,7 @@ class LocalInstanceSegmenter:
             x, y, w, h = cv2.boundingRect(other.contour.astype(np.int32))
             if max(w, h) < 2 * min(w, h):
                 continue
-            body = raster(other)
+            body = contour_region(other)
             hsv = cv2.cvtColor(view[y:y+h, x:x+w], cv2.COLOR_BGR2HSV)
             if np.median(hsv[:, :, 1][body['mask'] > 0]) >= 45:
                 continue
@@ -602,7 +677,7 @@ class LocalInstanceSegmenter:
             for c in candidates:
                 if not c.counted:
                     continue
-                region = raster(c)
+                region = contour_region(c)
                 common = intersection(body, region)
                 if common >= .15 * min(np.count_nonzero(body['mask']), np.count_nonzero(region['mask'])):
                     overlaps.append((c, region))
@@ -616,19 +691,14 @@ class LocalInstanceSegmenter:
             common = intersection(a, b)
             return common / (np.count_nonzero(a['mask']) + np.count_nonzero(b['mask']) - common)
 
-        height, width = view.shape[:2]
         matches = []
         for turn in (1, 2):
-            rotated = np.ascontiguousarray(np.rot90(view, -turn))
             best = (0., 0.)
-            for p in self.predict(rotated, 960, .5):
-                _, top, right, bottom = p['box']
-                offset = (top, height-right) if turn == 1 else (width-right, height-bottom)
-                placed = dict(offset=offset, mask=np.rot90(p['mask'], turn))
+            for placed in self.rotated_proposals(view, turn, cache):
                 # A second plausible body must stay available for inspection.
-                if p['score'] >= .6 and agreement(placed, fragment) >= .5:
+                if placed['score'] >= .6 and agreement(placed, fragment) >= .5:
                     return 0, turn
-                best = max(best, (agreement(placed, body), p['score']))
+                best = max(best, (agreement(placed, body), placed['score']))
             if best[0] < .55:
                 return 0, turn
             matches.append(best)
@@ -653,6 +723,7 @@ class LocalInstanceSegmenter:
                         'visible_segment_count':0,
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
                         'thin_recheck_seeds':0,'thin_recheck_views':0,'thin_recheck_matches':0,
+                        'rotated_body_matches':0,'rotated_body_extra_views':0,
                         'contour_recheck_views':0,'contour_replacements':0,
                         'edge_texture_views':0,'edge_texture_matches':0,
                         'local_contrast_views':0,'local_contrast_matches':0,
@@ -747,8 +818,11 @@ class LocalInstanceSegmenter:
             contrast, contrast_views = self.recheck_local_contrast(view, probability, protected)
             candidates.extend(contrast)
         feed_holds = hold_feed_fragments(view, candidates)
-        swaps, swap_views = self.recheck_competing_contours(view, candidates)
-        views += checked + dark_views + contrast_views + swap_views
+        rotations = {}
+        swaps, swap_views = self.recheck_competing_contours(view, candidates, rotations)
+        rotated = self.recover_rotated_bodies(view, candidates, probability, rotations) if small else []
+        candidates.extend(rotated)
+        views += checked + dark_views + contrast_views + len(rotations)
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
             if c.path is not None:c.path=c.path+np.asarray(offset)
@@ -762,6 +836,7 @@ class LocalInstanceSegmenter:
                                             'local_contrast_each_view':.8},
                         'visible_segment_count':visible_segment_count(candidates),
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
+                        'rotated_body_matches':sum(c.count_reason == 'rotated_body_recheck' for c in candidates),'rotated_body_extra_views':len(rotations)-swap_views,
                         'contour_recheck_views':swap_views,'contour_replacements':swaps,
                         'edge_texture_views':edge_views,'edge_texture_matches':len(recovered),
                         'local_contrast_views':contrast_views,'local_contrast_matches':len(contrast),
