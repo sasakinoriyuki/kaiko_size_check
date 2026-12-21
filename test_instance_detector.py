@@ -193,6 +193,33 @@ class InstanceTests(unittest.TestCase):
         view[150:164, 120:192][mask > 0] = 40
         self.assertEqual(engine.recheck_local_contrast(view, probability, []), ([], 1))
 
+    def test_feed_review_preserves_small_larvae_and_measurements(self):
+        from instance_detector import hold_feed_fragments
+        from measurement import Candidate
+
+        view = np.full((300, 400, 3), (70, 95, 110), np.uint8)
+
+        def box(x, y, w, h):
+            contour = np.int32([[x,y], [x+w-1,y], [x+w-1,y+h-1], [x,y+h-1]])
+            return Candidate(contour, None, None, 'fragmented', counted=True)
+
+        large = [box(20, 30, 170, 30), box(20, 100, 190, 30)]
+        small = box(240, 40, 30, 20)
+        self.assertEqual(hold_feed_fragments(view, [small]+large[:1]), 0)
+        for protected in [box(220, 120, 30, 5), box(210, 160, 75, 50)]:
+            self.assertEqual(hold_feed_fragments(view, large+[protected]), 0)
+        small.visible_length_px = 20
+        self.assertEqual(hold_feed_fragments(view, large+[small]), 0)
+        small.visible_length_px = None
+        for color in (210, 30, (40, 100, 45)):
+            copy = view.copy()
+            copy[40:60, 240:270] = color
+            self.assertEqual(hold_feed_fragments(copy, large+[small]), 0)
+        self.assertEqual(hold_feed_fragments(view, large+[small]), 1)
+        self.assertFalse(small.counted)
+        self.assertEqual(small.count_reason, 'possible_feed_fragment')
+        self.assertTrue(all(c.counted for c in large))
+
     def test_clipped_silver_rim_only_holds_fragment_tracing_arc(self):
         from instance_detector import hold_rim_fragments
         from measurement import Candidate

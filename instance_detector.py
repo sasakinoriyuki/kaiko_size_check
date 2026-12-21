@@ -94,6 +94,35 @@ def tile_positions(extent,size):
     return result
 
 
+def hold_feed_fragments(view, candidates):
+    """Move tiny, compact brown fragments to review without erasing their contours."""
+    counted = [c for c in candidates if c.counted]
+    if len(counted) < 3:
+        return 0
+    boxes = [cv2.boundingRect(c.contour.astype(np.int32)) for c in counted]
+    typical = np.median([max(w, h) for _, _, w, h in boxes])
+    held = 0
+    for c, (x, y, w, h) in zip(counted, boxes):
+        if (c.reason != 'fragmented' or c.length_px is not None
+                or c.visible_length_px is not None or c.width_px is not None
+                or max(w, h) * 4 > typical):
+            continue
+        points = c.contour.astype(np.int32)
+        if cv2.contourArea(points) < .25 * max(w, h)**2:
+            continue
+        mask = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(mask, [points - np.int32([x, y])], 1)
+        hsv = cv2.cvtColor(view[y:y+h, x:x+w], cv2.COLOR_BGR2HSV)
+        hue, sat, value = hsv[mask > 0].T
+        brown = (hue >= 5) & (hue <= 30) & (sat >= 45) & (value < 160)
+        if np.mean(brown) < .65:
+            continue
+        c.counted = False
+        c.reason = c.count_reason = 'possible_feed_fragment'
+        held += 1
+    return held
+
+
 def hold_rim_fragments(view, candidates):
     """Keep broken detections tracing a silver disc's rim available for review."""
     fragments = [c for c in candidates if c.counted and c.reason == 'fragmented']
@@ -534,7 +563,7 @@ class LocalInstanceSegmenter:
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
                         'thin_recheck_seeds':0,'thin_recheck_views':0,'thin_recheck_matches':0,
                         'local_contrast_views':0,'local_contrast_matches':0,
-                        'possible_coin_rims':0,'dark_recheck_views':0,'dark_recheck_matches':0,
+                        'possible_feed_fragments':0,'possible_coin_rims':0,'dark_recheck_views':0,'dark_recheck_matches':0,
                         'tile_edge_review_regions':0,'tile_edge_recheck_views':0,'tile_edge_recheck_matches':0,
                         **assign_instance_ids([])}
         view,offset=content_view(frame,effective)
@@ -616,6 +645,7 @@ class LocalInstanceSegmenter:
         if small and not any(c.counted for c in candidates):
             contrast, contrast_views = self.recheck_local_contrast(view, probability, protected)
             candidates.extend(contrast)
+        feed_holds = hold_feed_fragments(view, candidates)
         views += checked + dark_views + contrast_views
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
@@ -631,7 +661,7 @@ class LocalInstanceSegmenter:
                         'visible_segment_count':visible_segment_count(candidates),
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
                         'local_contrast_views':contrast_views,'local_contrast_matches':len(contrast),
-                        'possible_coin_rims':rim_holds,'dark_recheck_views':dark_views,'dark_recheck_matches':len(dark),
+                        'possible_feed_fragments':feed_holds,'possible_coin_rims':rim_holds,'dark_recheck_views':dark_views,'dark_recheck_matches':len(dark),
                         'tile_edge_review_regions':len(edge_reviews)-confirmed,
                         'tile_edge_recheck_views':checked,'tile_edge_recheck_matches':confirmed,
                         **recheck,
