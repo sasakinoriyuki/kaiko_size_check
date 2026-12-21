@@ -69,6 +69,13 @@ def run(installed_root,expected_version,rounds=3,coin_trial=False):
                 assert report['model_info']['runtime']['device'] in {'cpu','cuda'}
                 results.append({'round':turn+1,'case':name,'count':count,'full':full,
                                 'zip_pixels_and_metadata_valid':True})
+        if coin_trial:
+            app.start_ai_once(adaptive=True)
+            completed()
+            assert app.last_model_info['tile_side_px'] == 320
+            app.start_ai_once()
+            completed()
+            assert app.last_model_info['tile_side_px'] == 512
         # Open the ZIP through the real file-open route, then re-analyze it.
         with patch('app.filedialog.askopenfilename',return_value=str(saved)):
             app.open_file()
@@ -112,10 +119,20 @@ def run(installed_root,expected_version,rounds=3,coin_trial=False):
         until=time.monotonic()+15
         while review.queue.current is None and time.monotonic()<until:root.update();time.sleep(.03)
         assert review.queue.current and len(review.queue.objects)==1
+        if coin_trial:
+            from review_detector_training import train_and_compare
+            from review_detector_evaluation import compare_detectors
+            assert callable(train_and_compare) and callable(compare_detectors)
+            review.age.current(2)
+            review.change_instar()
         review.selected=0;review.delete();review.undo();assert len(review.queue.objects)==1
         review.begin();review.points=[[60,40],[90,40],[90,60]];review.finish_polygon()
         assert len(review.queue.objects)==2
         review.complete();assert review.queue.position==1
+        if coin_trial:
+            assert review.age.current()==0
+            review.age.current(2)
+            review.change_instar()
         review.complete();assert review.queue.current is None
         exported,review_count=review.queue.export();assert review_count==2 and exported
         review.prepare_reviews()
@@ -127,6 +144,9 @@ def run(installed_root,expected_version,rounds=3,coin_trial=False):
         prepared=json.loads((review_data/'improvement/latest_dataset.json').read_text(encoding='utf-8'))
         assert prepared['summary']['train_images']==prepared['summary']['validation_images']==1
         assert not prepared['summary']['model_applied']
+        if coin_trial:
+            for split in ('train','validation'):
+                assert prepared['summary']['instar_coverage'][split]['2']['images']==1
         review.close()
         if coin_trial:
             app.stop_ai()

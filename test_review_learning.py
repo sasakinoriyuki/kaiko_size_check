@@ -4,7 +4,7 @@ from zipfile import ZipFile
 import cv2,numpy as np
 from improvement_review import ReviewQueue,atomic
 from test_improvement_review import fixture
-from review_learning import prepare,import_exports,masks,assign_splits,compare_annotations,train_candidate
+from review_learning import prepare,import_exports,masks,assign_splits,compare_annotations,train_candidate,review_instar
 
 
 def reviewed(data,name,value,video='abcdefghijk',date='20261101'):
@@ -18,6 +18,14 @@ def reviewed(data,name,value,video='abcdefghijk',date='20261101'):
 
 
 class ReviewLearningTests(unittest.TestCase):
+    def test_instar_metadata_prefers_explicit_value_and_holds_ambiguous_titles(self):
+        self.assertEqual(review_instar({'declared_instar': 3, 'video_title': '１齢'}), (3, 'declared'))
+        self.assertEqual(review_instar({'video_title': '蚕の４齢 2日目'}), (4, 'video_title'))
+        self.assertEqual(review_instar({'video_title': '孵化直後'}), (1, 'video_title'))
+        self.assertEqual(review_instar({'video_title': '２齢と３齢'}), (None, None))
+        self.assertEqual(review_instar({'video_title': '１齢から脱皮して２齢'}), (None, None))
+        self.assertEqual(review_instar({'video_title': '11齢と書かれた不明画像'}), (None, None))
+
     def test_unknown_pixels_and_positive_over_rejected_region(self):
         r={'objects':[{'polygon':[[10,10],[30,10],[30,30],[10,30]]}],
            'rejected_predictions':[{'polygon':[[0,0],[50,0],[50,50],[0,50]]}]}
@@ -32,6 +40,21 @@ class ReviewLearningTests(unittest.TestCase):
         self.assertNotEqual(groups['video:aaaaaaaaaaa'],groups['video:ccccccccccc'])
         again,reg2=assign_splits(data+[item('ddddddddddd','20260104')],reg)
         self.assertTrue(all(again[k]==v for k,v in groups.items()))
+    def test_five_instars_get_separate_holdouts_when_sources_allow(self):
+        def item(stage, day):
+            collection = {'declared_instar': stage, 'recording_date': f'202611{day:02}'}
+            return {'record': {'collection': collection, 'objects': [{}]}}
+
+        first_days = [item(age, age) for age in range(1, 6)]
+        second_days = [item(age, age + 10) for age in range(1, 6)]
+        first, registry = assign_splits(first_days, {})
+        self.assertEqual(set(first.values()), {'train'})
+        later, _ = assign_splits(first_days + second_days, registry)
+        from_scratch, _ = assign_splits(first_days + second_days, {})
+        for age in range(1, 6):
+            early, late = f'date:202611{age:02}', f'date:202611{age + 10:02}'
+            self.assertEqual((later[early], later[late]), ('train', 'validation'))
+            self.assertEqual({from_scratch[early], from_scratch[late]}, {'train', 'validation'})
     def test_historical_split_conflicts_are_quarantined(self):
         data=[{'record':{'collection':{'video_id':'aaaaaaaaaaa','upload_date':'20260101'}}}]
         g,r=assign_splits(data,{'keys':{'video:aaaaaaaaaaa':'train','date:20260101':'validation'}})

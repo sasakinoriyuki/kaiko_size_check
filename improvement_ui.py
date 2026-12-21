@@ -28,6 +28,7 @@ class ImprovementWindow:
         ttk.Button(learning,text='修正ZIPを取り込む',command=self.import_reviews).pack(side='left',padx=3)
         ttk.Button(learning,text='修正を集計・学習準備',command=self.prepare_reviews).pack(side='left',padx=3)
         ttk.Button(learning,text='背景除外モデルの試験学習',command=self.train_reviews).pack(side='left',padx=3)
+        ttk.Button(learning,text='蚕の検出を試験学習',command=self.train_detector).pack(side='left',padx=3)
         ttk.Label(learning,text='本番モデルは自動で変更しません。').pack(side='left',padx=8)
         root.report_callback_exception=lambda kind,value,tb:self.status.set('操作・保存に失敗しました：'+str(value))
         ttk.Label(root,textvariable=self.status,padding=8,wraplength=1250).pack(fill='x')
@@ -38,6 +39,11 @@ class ImprovementWindow:
         horizontal=ttk.Scrollbar(area,orient='horizontal',command=self.canvas.xview);horizontal.grid(row=1,column=0,sticky='ew')
         self.canvas.configure(xscrollcommand=horizontal.set,yscrollcommand=vertical.set)
         side=ttk.Frame(area,padding=8);side.grid(row=0,column=2,sticky='ns')
+        ttk.Label(side, text='この画像の齢').pack()
+        self.age_options = [None, 1, 2, 3, 4, 5, 'unknown']
+        self.age = ttk.Combobox(side, state='disabled', width=22)
+        self.age.pack(fill='x', pady=(0, 8))
+        self.age.bind('<<ComboboxSelected>>', self.change_instar)
         self.zoom=tk.DoubleVar(value=1)
         ttk.Label(side,text='画像の拡大（スクロールで移動）').pack()
         ttk.Scale(side,from_=1,to=8,variable=self.zoom,command=lambda value:self.render()).pack(fill='x')
@@ -82,11 +88,25 @@ class ImprovementWindow:
         try:image=self.queue.next()
         except Exception as exc:self.status.set('画像を開けません：'+str(exc));return
         self.refresh()
+        self.age.configure(state='disabled')
+        self.age.set('')
         if image is None:
             self.status.set('今回の画像は終わりです。「修正データをZIPへ」で完了分をまとめられます。' if self.queue.items else '保存済みの画像がありません。通常画面で「アーカイブを自動収集・解析」を実行するか、data/archive_batchを引き継いでください。')
         else:
+            from review_learning import review_instar
+            collection = dict(self.queue.info['collection'])
+            override = collection.pop('instar_override', None)
+            stage, source = review_instar(collection)
+            original = '撮影記録' if source == 'declared' else 'タイトル推定'
+            label = f'{original}（{stage}齢）' if stage else '自動（齢不明）'
+            self.age.configure(state='readonly', values=[label, '1齢', '2齢', '3齢', '4齢', '5齢', '不明・混在'])
+            self.age.current(self.age_options.index(override) if override in self.age_options else 0)
             self.status.set(f'{self.queue.position+1}/{len(self.queue.items)}　{self.queue.current["title"]}　修正後は「完了して次へ」')
             if not self.queue.objects and not self.queue.loaded_draft:self.analyze()
+    def change_instar(self, event=None):
+        if self.queue.current is not None and self.age.current() >= 0:
+            self.queue.set_instar(self.age_options[self.age.current()])
+
     def refresh(self):
         self.list.delete(0,'end')
         for i,obj in enumerate(self.queue.objects):
@@ -193,7 +213,8 @@ class ImprovementWindow:
         def task():
             from review_learning import prepare
             folder,r=prepare(self.queue.data)
-            return f'完了 {r["images"]}枚・蚕 {r["reviewed_objects"]}領域／追加 {r["added_objects"]}・削除 {r["deleted_objects"]}。学習 {r["train_images"]}枚、検証 {r["validation_images"]}枚、保留 {r["pending_images"]+r["quarantined_images"]}枚。結果：{folder}'
+            ages = '、'.join(f'{i}齢 {r["instar_coverage"]["train"][str(i)]["images"]}枚' for i in range(1,6))
+            return f'完了 {r["images"]}枚・蚕 {r["reviewed_objects"]}領域／追加 {r["added_objects"]}・削除 {r["deleted_objects"]}。学習 {r["train_images"]}枚、検証 {r["validation_images"]}枚、保留 {r["pending_images"]+r["quarantined_images"]}枚。学習用の内訳は{ages}。結果を{folder}に保存しました。'
         self.background(task)
     def train_reviews(self):
         def task():
@@ -204,6 +225,24 @@ class ImprovementWindow:
             before,after=result['before'],result['candidate']
             return f'試験学習完了。検証画素の蚕再現率 {before["foreground_recall"]:.1%}→{after["foreground_recall"]:.1%}、背景正解率 {before["background_specificity"]:.1%}→{after["background_specificity"]:.1%}。頭数の精度ではありません。本番未変更。結果：{run}'
         self.background(task)
+    def train_detector(self):
+        def task():
+            from pathlib import Path
+            from uuid import uuid4
+            from review_learning import prepare
+            from review_detector_training import train_and_compare
+            folder, _ = prepare(self.queue.data)
+            report = train_and_compare(folder, Path(__file__).parent / 'models',
+                                       folder / 'experiments' / uuid4().hex[:12])
+            before, after = (report[k]['overall'] for k in ('before', 'candidate'))
+            missing = '、'.join(str(i)+'齢' for i in report['instars_missing_reviewed_validation_animals'])
+            caution = f'検証用の蚕がいない齢は{missing}です。' if missing else ''
+            return (f'検証 {before["images"]}枚・正解 {before["reviewed_animals"]}頭。'
+                    f'見逃し {before["missed_animals"]}→{after["missed_animals"]}頭、'
+                    f'正解と対応しない検出 {before["unmatched_counted_animals"]}→'
+                    f'{after["unmatched_counted_animals"]}頭。{caution}使用中のモデルは変更していません。')
+        self.background(task)
+
     def close(self):
         if self.queue.current is not None:self.queue.save(False)
         self.closed=True

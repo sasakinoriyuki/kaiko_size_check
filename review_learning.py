@@ -9,6 +9,7 @@ import io
 import json
 import re
 import shutil
+import unicodedata
 from pathlib import Path
 import uuid
 from urllib.parse import urlparse,parse_qs
@@ -20,6 +21,35 @@ from scipy.optimize import linear_sum_assignment
 from improvement_review import atomic,read_source,resolve_source
 
 SHA=re.compile(r'^[0-9a-f]{64}$')
+
+
+def review_instar(collection):
+    override = collection.get('instar_override')
+    if override == 'unknown':
+        return None, 'review'
+    if type(override) is int and 1 <= override <= 5:
+        return override, 'review'
+    declared = collection.get('declared_instar')
+    if type(declared) is int and 1 <= declared <= 5:
+        return declared, 'declared'
+    from archive_review import infer_instar
+
+    title = unicodedata.normalize('NFKC', str(collection.get('video_title', '')))
+    mentions = re.findall(r'(?<!\d)[1-5一二三四五]\s*[齢齡]|孵化直後|孵化当日', title)
+    stages = {infer_instar(mention) for mention in mentions}
+    if len(stages) == 1:
+        return stages.pop(), 'video_title'
+    return None, None
+
+
+def instar_coverage(frames):
+    coverage = {str(stage): {'images': 0, 'reviewed_animals': 0} for stage in range(1, 6)}
+    coverage['unknown'] = {'images': 0, 'reviewed_animals': 0}
+    for frame in frames:
+        bucket = coverage.get(str(frame.get('instar')), coverage['unknown'])
+        bucket['images'] += 1
+        bucket['reviewed_animals'] += frame.get('reviewed_animals', 0)
+    return coverage
 
 
 def validate_review(record,image):
@@ -39,6 +69,9 @@ def validate_review(record,image):
             if np.any(p<0) or np.any(p[:,0]>=w) or np.any(p[:,1]>=h) or cv2.contourArea(p.astype(np.float32))<1:raise ValueError('輪郭が画像の外か、面積がありません。')
             if key=='objects' and (obj.get('review_status')!='human_confirmed' or obj.get('visibility') not in {'full','partial','unknown'}):raise ValueError('未確認の輪郭は学習に使えません。')
     if not isinstance(record.get('collection',{}),dict):raise ValueError('動画の情報が不正です。')
+    override = record.get('collection', {}).get('instar_override')
+    if override not in (None, 'unknown') and (type(override) is not int or override not in range(1, 6)):
+        raise ValueError('修正した齢は1〜5または不明を指定してください。')
     return record
 
 
@@ -117,20 +150,48 @@ def assign_splits(items,registry):
         for g in touch:components.remove(g);keys|=g
         components.append(keys)
     mapping=copy.deepcopy(registry.get('keys',{}));groups={}
-    eligible=[g for g in components if 'unknown_source' not in g]
+    eligible=[frozenset(g) for g in components if 'unknown_source' not in g]
     if len(eligible)<2 and not mapping:return {k:'pending' for g in components for k in g},registry
-    fresh=[g for g in eligible if not any(k in mapping for k in g)]
-    initial_validation=max(fresh,key=lambda g:hashlib.sha256('|'.join(sorted(g)).encode()).hexdigest()) if fresh and not mapping else None
-    for g in components:
-        if 'unknown_source' in g:
-            for k in g:groups[k]='pending'
+    group_for_key = {key: group for group in eligible for key in group}
+    ages = {group: set() for group in eligible}
+    for item in items:
+        record = item['record']
+        stage, _ = review_instar(record.get('collection', {}))
+        group = group_for_key.get(next(iter(source_keys(record))))
+        if group is not None and stage is not None and record.get('objects'):
+            ages[group].add(stage)
+
+    def stable_order(group):
+        return hashlib.sha256('|'.join(sorted(group)).encode()).hexdigest()
+
+    fresh = []
+    splits = {}
+    for group in eligible:
+        old = {mapping[key] for key in group if key in mapping}
+        if len(old) > 1 or 'quarantine' in old:
+            splits[group] = 'quarantine'
+        elif old:
+            splits[group] = next(iter(old))
+        else:
+            fresh.append(group)
+            splits[group] = ('validation' if mapping and not ages[group]
+                             and int(stable_order(group)[:8], 16) % 5 == 0 else 'train')
+    by_age = {age: {group for group in eligible if age in ages[group]} for age in range(1, 6)}
+    for age in sorted(by_age, key=lambda age: (len(by_age[age]), age)):
+        if any(splits[group] == 'validation' for group in by_age[age]):
             continue
-        old={mapping[k] for k in g if k in mapping}
-        if len(old)>1 or 'quarantine' in old:split='quarantine'
-        elif old:split=next(iter(old))
-        elif initial_validation is g:split='validation'
-        else:split='validation' if int(hashlib.sha256('|'.join(sorted(g)).encode()).hexdigest()[:8],16)%5==0 and initial_validation is None else 'train'
+        possible = [group for group in fresh if group in by_age[age] and splits[group] == 'train'
+                    and all(any(other != group and splits[other] == 'train' for other in by_age[stage])
+                            for stage in ages[group])]
+        if possible:
+            splits[max(possible, key=stable_order)] = 'validation'
+    if not mapping and 'validation' not in splits.values():
+        unclassified = [group for group in fresh if not ages[group]]
+        if unclassified:
+            splits[max(unclassified, key=stable_order)] = 'validation'
+    for g, split in splits.items():
         for k in g:mapping[k]=groups[k]=split
+    groups.update({k: 'pending' for g in components if 'unknown_source' in g for k in g})
     return groups,{'schema':1,'keys':mapping}
 
 
@@ -197,7 +258,7 @@ def prepare(data):
     registry=json.loads(registry_path.read_text(encoding='utf-8')) if registry_path.exists() else {'schema':1,'keys':{}}
     groups,registry=assign_splits(items,registry)
     atomic(registry_path,registry)
-    identity=hashlib.sha256(json.dumps([(i['record']['source_sha256'],i['review_sha256']) for i in items],sort_keys=True).encode()+json.dumps(groups,sort_keys=True).encode()).hexdigest()[:20]
+    identity=hashlib.sha256(b'with-instar-metadata\n'+json.dumps([(i['record']['source_sha256'],i['review_sha256']) for i in items],sort_keys=True).encode()+json.dumps(groups,sort_keys=True).encode()).hexdigest()[:20]
     target=folder/'datasets'/identity
     if (target/'report.json').is_file():
         summary=json.loads((target/'report.json').read_text(encoding='utf-8'))
@@ -213,9 +274,11 @@ def prepare(data):
             (stage/image_name).write_bytes(raw)
             Image.fromarray(labels).save(stage/label_name)
             split=groups[next(iter(source_keys(r)))];analysis=compare_annotations(r)
+            instar, instar_source = review_instar(r.get('collection', {}))
             frames.append({'id':digest,'image':image_name,'image_sha256':digest,'labels':label_name,'roi':[0,0,w,h],
                            'labels_sha256':hashlib.sha256((stage/label_name).read_bytes()).hexdigest(),
                            'split':split,'source_keys':sorted(source_keys(r)),'review_sha256':item['review_sha256'],
+                           'instar':instar,'instar_source':instar_source,'reviewed_animals':analysis['reviewed_objects'],
                            'positive_pixels':int((labels==1).sum()),'negative_pixels':int((labels==0).sum())})
             reports.append({'source_sha256':digest,'split':split,**analysis})
         manifest={'schema_version':1,'ignore_value':255,'annotation_origin':'completed_human_reviews',
@@ -225,6 +288,8 @@ def prepare(data):
                  'pending_images':sum(f['split']=='pending' for f in frames),'reviewed_objects':sum(r['reviewed_objects'] for r in reports),
                  'added_objects':sum(r['added_objects'] for r in reports),'deleted_objects':sum(r['deleted_objects'] for r in reports),
                  'changed_outlines':sum(r['changed_outlines'] for r in reports),'details':reports,
+                 'instar_coverage':{split:instar_coverage([f for f in frames if f['split']==split])
+                                   for split in ('train','validation','pending','quarantine')},
                  'training_performed':False,'model_applied':False,'split_policy':'same video or date never crosses train/validation; conflicting historical groups quarantined'}
         atomic(stage/'dataset.json',manifest);atomic(stage/'report.json',summary);stage.rename(target)
     finally:

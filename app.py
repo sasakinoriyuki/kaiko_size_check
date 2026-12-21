@@ -144,6 +144,7 @@ class App:
 
     def new_series(self):
         self.series = uuid.uuid4().hex[:12]
+        self.adaptive_tiles = False
         self.ai_generation = getattr(self, "ai_generation", 0) + 1
         self.history = []
         self.last_log = -1e20
@@ -200,6 +201,7 @@ class App:
         ai.pack(fill="x")
         ttk.Button(ai, text="AIでこの画面を解析", command=self.start_ai_once).pack(side="left")
         ttk.Button(ai, text="小さい蚕を細かく探索（試験）", command=self.start_ai_fine).pack(side="left", padx=5)
+        ttk.Button(ai, text="縮小画像を再探索", command=lambda: self.start_ai_once(adaptive=True)).pack(side="left")
         ttk.Button(ai, text="AIで映像を繰り返し解析", command=self.start_ai_live).pack(side="left", padx=5)
         ttk.Button(ai, text="色と形の抽出に戻る", command=self.stop_ai).pack(side="left")
         ttk.Label(ai, text="自動計測は無料の蚕専用モデルを使用。小さい蚕は拡大探索。緑：体長推定／橙：体長保留。", wraplength=300).pack(side="left", padx=8)
@@ -802,7 +804,10 @@ class App:
         for key, var in self.params.items():
             var.set(str(getattr(settings, key)))
 
-    def start_ai_once(self, fine=False):
+    def start_ai_once(self, fine=False, *, adaptive=False):
+        if adaptive and self.selected_ai_engine() != 'instance':
+            self.tell('縮小画像の再探索は「自動計測（1〜5齢）」で使えます。')
+            return
         if self.selected_ai_engine() == 'threshold':
             self.process()
             return
@@ -819,6 +824,7 @@ class App:
         self.ai_mode, self.ai_failed = "single", False
         self.mode, self.points = "auto", []
         self.new_series()
+        self.adaptive_tiles = adaptive
         self.request_ai(self.frame, self.position)
 
     def start_ai_live(self):
@@ -849,7 +855,8 @@ class App:
             self.ai_pending = True
             return
         job = AIJob(frame.copy(), position, self.settings, self.roi,
-                    (self.series, self.ai_generation), backend=self.selected_ai_engine())
+                    (self.series, self.ai_generation), backend=self.selected_ai_engine(),
+                    adaptive_tiles=getattr(self, 'adaptive_tiles', False))
         if self.ai_worker.submit(job):
             self.ai_pending = False
             timing = "蚕を個別に検出・体長を計算しています。初回はモデルを準備します。" if job.backend == 'instance' else ("自作モデルで解析中です。" if job.backend.startswith("scratch") else ("詳細探索中です。CPUでは数分かかる場合があります。" if self.settings.ai_search == "fine" else "AI解析中です。CPUでは数十秒かかる場合があります。"))
@@ -898,7 +905,8 @@ class App:
         name = (f"自作モデル {version}・静止結果" if version else "自作モデル・静止結果") if job.backend.startswith("scratch") else ("AI詳細探索・静止結果" if fine else "AI静止結果")
         prefix = f"{name}（{result['device']}・{result['seconds']:.1f}秒）\n"
         if job.backend == 'instance':
-            prefix = f"自動計測・推定（{result['device']}・{result['seconds']:.1f}秒）\n"
+            mode = '縮小画像の再探索' if job.adaptive_tiles else '自動計測・推定'
+            prefix = f"{mode}（{result['device']}・{result['seconds']:.1f}秒）\n"
             self.publish_candidates('auto_instance_estimate',prefix,self.ai_mode == 'single')
             self.tell(f"頭数・サイズを推定しました（{result['seconds']:.1f}秒）。緑は全長、黄点線は見える連続部分だけの参考値です。全長平均に可視部分は含めません。")
             return
@@ -1076,7 +1084,7 @@ class App:
             )
             self.result.set(prefix + f"頭数推定 {counts['estimated_count']} 頭（画面内）\n頭数の要確認 {counts['uncertain_regions']} 候補\n全長推定 {counts['measured_count']} 匹分\n全長保留 {counts['unmeasured_count']} 頭（可視部 {partials} 頭）\n全長平均 {mean}\n最小〜最大 {span}\n{size_scale}")
             self.items.delete(0,'end')
-            reasons={'low_confidence':'検出の確信度不足','edge':'画面端','fragmented':'輪郭の欠け','branch':'輪郭の分岐','loop':'輪郭の重なり','overlap':'個体の重なり','overlap_at_end':'頭尾の重なり','shape':'形状確認','short':'小さすぎる','outside_mask':'中心線の確認','rechecked_body':'拡大再確認・頭尾は未確認','dark_body_recheck':'明暗反転で再確認・頭尾は未確認','local_contrast_recheck':'周囲との明暗差で再確認・頭尾は未確認','edge_texture_recheck':'画面端で再確認・全身が見えません','rotated_contour_recheck':'重なった輪郭を再確認・頭尾は未確認','rotated_body_recheck':'画像の向きを変えて再確認・頭尾は未確認','possible_coin_rim':'硬貨の縁の可能性'}
+            reasons={'low_confidence':'検出の確信度不足','edge':'画面端','fragmented':'輪郭の欠け','branch':'輪郭の分岐','loop':'輪郭の重なり','overlap':'個体の重なり','overlap_at_end':'頭尾の重なり','shape':'形状確認','short':'小さすぎる','outside_mask':'中心線の確認','rechecked_body':'拡大再確認・頭尾は未確認','dark_body_recheck':'明暗反転で再確認・頭尾は未確認','local_contrast_recheck':'周囲との明暗差で再確認・頭尾は未確認','edge_texture_recheck':'画面端で再確認・全身が見えません','rotated_contour_recheck':'重なった輪郭を再確認・頭尾は未確認','rotated_body_recheck':'画像の向きを変えて再確認・頭尾は未確認','reflected_contour_recheck':'反転と拡大で輪郭を再確認・頭尾は未確認','group_texture_recheck':'複数の個体を回転して再確認・頭尾は未確認','large_body_recheck':'縮小と回転で再確認・頭尾は未確認','possible_coin_rim':'硬貨の縁の可能性'}
             for c in self.candidates:
                 if not c.counted:continue
                 label=f'{c.instance_id:02d}' if c.instance_id is not None else '—'

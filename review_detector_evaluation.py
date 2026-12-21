@@ -1,4 +1,4 @@
-"""Compare a review-trained texture checkpoint through the normal instance detector."""
+"""Compare review-trained checkpoints through the normal instance detector."""
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import cv2
 
 from improvement_review import atomic
 from measurement import Settings
-from review_learning import load_frame, match_contours
+from review_learning import instar_coverage, load_frame, match_contours
 
 
 def score_frame(candidates, confirmed):
@@ -41,16 +41,61 @@ def summarize_scores(scores):
     matches = [match for score in scores for match in score['matches']]
     matched = len(matches)
     return {
+        'images': len(scores),
         'reviewed_animals': reviewed,
         'counted_animals': estimated,
         'matched_animals': matched,
         'missed_animals': reviewed - matched,
         'unmatched_counted_animals': estimated - matched,
-        'mean_absolute_count_error': sum(s['absolute_count_error'] for s in scores) / len(scores),
+        'recall': matched / reviewed if reviewed else None,
+        'precision': matched / estimated if estimated else None,
+        'mean_absolute_count_error': sum(s['absolute_count_error'] for s in scores) / len(scores) if scores else None,
         'mean_matched_contour_iou': sum(m['contour_iou'] for m in matches) / matched if matched else None,
         'full_length_estimates_on_partial_animals': sum(
             m['review_visibility'] == 'partial' and m['length_px'] is not None for m in matches
         ),
+    }
+
+
+def evaluate_detector(detector, folder, frames, annotations, mode='standard'):
+    settings = Settings(ai_search=mode)
+    rows = []
+    for frame in frames:
+        rgb, _ = load_frame(folder, frame)
+        digest = frame['image_sha256']
+        candidates, _ = detector.analyze(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), settings)
+        rows.append({'source_sha256': digest, 'instar': frame.get('instar'),
+                     'instar_source': frame.get('instar_source'),
+                     **score_frame(candidates, annotations[digest])})
+    return {
+        'overall': summarize_scores(rows),
+        'by_instar': {stage: summarize_scores([row for row in rows if str(row['instar'] or 'unknown') == stage])
+                      for stage in ('1', '2', '3', '4', '5', 'unknown')},
+        'details': rows,
+    }
+
+
+def compare_detectors(dataset, base_detector, candidate_path, texture_path, *, mode='standard'):
+    from instance_detector import LocalInstanceSegmenter
+    from review_detector_training import load_classifier, read_reviews
+
+    folder, fingerprint, groups, annotations = read_reviews(dataset)
+    validation = groups['validation']
+    if not groups['train'] or not validation:
+        raise ValueError('学習用と、別の撮影元の検証用画像が必要です。')
+    detector = LocalInstanceSegmenter(model_path=base_detector, texture_model_path=texture_path)
+    before = evaluate_detector(detector, folder, validation, annotations, mode)
+    load_classifier(detector.model, candidate_path, dataset_sha256=fingerprint)
+    after = evaluate_detector(detector, folder, validation, annotations, mode)
+    coverage = {split: instar_coverage(frames) for split, frames in groups.items()}
+    return {
+        'search_mode': mode, 'instar_coverage': coverage,
+        'instars_missing_reviewed_validation_animals': [
+            stage for stage in range(1, 6) if coverage['validation'][str(stage)]['reviewed_animals'] == 0
+        ],
+        'before': before, 'candidate': after,
+        'matching_threshold': .5, 'scope': 'counted visible animals on grouped validation frames',
+        'base_training_overlap_checked': False, 'model_applied': False,
     }
 
 
@@ -122,16 +167,29 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dataset', type=Path, required=True)
-    parser.add_argument('--base-model', type=Path, required=True)
+    parser.add_argument('--base-model', type=Path,
+                        help='Base texture weight for a texture-candidate evaluation')
     parser.add_argument('--candidate', type=Path, required=True)
     parser.add_argument('--detector', type=Path)
+    parser.add_argument('--texture', type=Path,
+                        help='Unchanged texture weight for a detector-candidate evaluation')
+    parser.add_argument('--mode', choices=['standard', 'fine'], default='standard')
     args = parser.parse_args()
-    report = compare_instance_models(args.dataset, args.base_model, args.candidate,
-                                     detector_path=args.detector)
-    output = args.candidate.parent / 'instance_evaluation.json'
+    if args.texture is not None and args.detector is not None and args.base_model is None:
+        report = compare_detectors(args.dataset, args.detector, args.candidate, args.texture,
+                                   mode=args.mode)
+        public_summary = {**report, **{key: {k: v for k, v in report[key].items() if k != 'details'}
+                                       for key in ('before', 'candidate')}}
+        output = args.candidate.parent / f'detector_evaluation_{args.mode}.json'
+    elif args.base_model is not None and args.texture is None:
+        report = compare_instance_models(args.dataset, args.base_model, args.candidate,
+                                         detector_path=args.detector)
+        public_summary = {key: value for key, value in report.items() if key != 'details'}
+        output = args.candidate.parent / 'instance_evaluation.json'
+    else:
+        parser.error('Specify --base-model for a texture candidate or --detector and --texture for a detector candidate.')
     atomic(output, report)
-    print(json.dumps({key: value for key, value in report.items() if key != 'details'},
-                     ensure_ascii=False, indent=2))
+    print(json.dumps(public_summary, ensure_ascii=False, indent=2))
     print(output)
 
 

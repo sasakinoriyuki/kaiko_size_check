@@ -32,7 +32,8 @@ def stage_candidate(source, output, unpacked, channel, *, with_coin=False):
     version = '2026.12.14-coin-live-check' if with_coin else VERSION
     updates = {DETECTOR: (source / 'instance_detector.py').read_bytes()}
     if with_coin:
-        for name in ('app.py', 'coin_scale.py'):
+        for name in ('app.py', 'coin_scale.py', 'ai_measurement.py', 'improvement_ui.py', 'improvement_review.py',
+                     'review_learning.py', 'review_detector_training.py', 'review_detector_evaluation.py'):
             updates['_internal/' + name] = (source / name).read_bytes()
 
     package = BytesIO()

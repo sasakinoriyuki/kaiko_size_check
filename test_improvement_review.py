@@ -16,6 +16,22 @@ def fixture(data,name,value=100,crop=None):
 
 
 class ImprovementTests(unittest.TestCase):
+    def test_review_age_can_override_title_resume_and_clear(self):
+        from review_learning import review_instar
+        with tempfile.TemporaryDirectory() as d:
+            fixture(d,'a')
+            q=ReviewQueue(d);q.scan();q.next()
+            q.set_instar(3)
+            q=ReviewQueue(d);q.scan();q.next()
+            self.assertEqual(review_instar(q.info['collection']), (3,'review'))
+            q.info['collection']['video_title']='1齢'
+            q.set_instar('unknown')
+            self.assertEqual(review_instar(q.info['collection']), (None,'review'))
+            q.set_instar(None)
+            self.assertEqual(review_instar(q.info['collection']), (1,'video_title'))
+            for value in (True,0,6,'5'):
+                with self.assertRaises(ValueError):q.set_instar(value)
+
     def test_duplicate_images_have_one_queue_item_and_latest_predictions(self):
         with tempfile.TemporaryDirectory() as d:
             fixture(d,'a');fixture(d,'b');q=ReviewQueue(d);q.scan();self.assertEqual(len(q.items),1)

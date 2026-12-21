@@ -118,13 +118,30 @@ class ReviewQueue:
         if hashlib.sha256(raw).hexdigest()!=self.current['sha256']:raise ValueError('元画像が変更されました。')
         path=self.record_path(self.current['sha256'])
         self.loaded_draft=path.is_file()
+        self.info['collection'] = dict(self.info.get('collection') or {})
         if path.is_file():
             record=json.loads(path.read_text(encoding='utf-8'));self.objects=record['objects'];self.rejected=record.get('rejected_predictions',[])
         else:self.objects=predictions(self.info,self.image.shape);self.rejected=[]
+        if self.loaded_draft:
+            saved = record.get('collection') or {}
+            if 'instar_override' in saved:
+                self.info['collection']['instar_override'] = saved['instar_override']
         self.original=record.get('original_predictions',predictions(self.info,self.image.shape)) if path.is_file() else copy.deepcopy(self.objects)
         self.baseline_available=(record.get('baseline_available',bool(self.original)) if path.is_file() else
                                  isinstance((self.info.get('model_info') or {}).get('instances'),list))
         self.save(False);return self.image
+    def set_instar(self, value):
+        if self.current is None:
+            raise ValueError('画像を選択してください。')
+        if value not in (None, 'unknown') and (type(value) is not int or value not in range(1, 6)):
+            raise ValueError('齢は1〜5または不明を指定してください。')
+        collection = self.info['collection']
+        if value is None:
+            collection.pop('instar_override', None)
+        else:
+            collection['instar_override'] = value
+        self.save(False)
+
     def change(self):self.history.append(copy.deepcopy((self.objects,self.rejected)))
     def add(self,points,visibility='unknown'):
         p=np.asarray(points,dtype=float).reshape(-1,2)

@@ -128,24 +128,37 @@ def hold_feed_fragments(view, candidates):
     if len(counted) < 3:
         return 0
     boxes = [cv2.boundingRect(c.contour.astype(np.int32)) for c in counted]
-    typical = np.median([max(w, h) for _, _, w, h in boxes])
+    sizes = sorted(max(w, h) for _, _, w, h in boxes)
+    typical = np.median(sizes)
+    # Only small outliers can qualify. Compare each to the median of
+    # its peers so that a crumb cannot depress its own reference size.
+    other_size = np.median(sizes[1:])
     held = 0
     for c, (x, y, w, h) in zip(counted, boxes):
+        partial = c.visible_length_px is not None
         if (c.reason != 'fragmented' or c.length_px is not None
-                or c.visible_length_px is not None or c.width_px is not None
-                or max(w, h) * 4 > typical):
+                or c.width_px is not None or max(w, h) * 4 > (other_size if partial else typical)):
             continue
         points = c.contour.astype(np.int32)
-        if cv2.contourArea(points) < .25 * max(w, h)**2:
+        if partial:
+            # A skeleton through a food crumb can look like a visible
+            # segment. Protect confident or slender bodies at every angle.
+            short, long = sorted(cv2.minAreaRect(points)[1])
+            if (c.confidence is None or c.confidence >= .8 or short <= 0
+                    or long >= 3 * short or cv2.contourArea(points) < .5 * short * long):
+                continue
+        elif cv2.contourArea(points) < .25 * max(w, h)**2:
             continue
         mask = np.zeros((h, w), np.uint8)
         cv2.fillPoly(mask, [points - np.int32([x, y])], 1)
         hsv = cv2.cvtColor(view[y:y+h, x:x+w], cv2.COLOR_BGR2HSV)
         hue, sat, value = hsv[mask > 0].T
         brown = (hue >= 5) & (hue <= 30) & (sat >= 45) & (value < 160)
-        if np.mean(brown) < .65:
+        if np.mean(brown) < (.8 if partial else .65):
             continue
         c.counted = False
+        c.visible_length_px = c.visible_path = c.visible_width_px = None
+        c.visible_note = ''
         c.reason = c.count_reason = 'possible_feed_fragment'
         held += 1
     return held
@@ -276,7 +289,7 @@ class LocalInstanceSegmenter:
         self.device='cuda' if torch.cuda.is_available() else 'cpu'
         self.model=load_detector(ensure_instance_model(model_path),self.device)
         self.model_sha256=MODEL_SHA256
-        self.metadata={'model_version':'DSRI instances + dark body recheck v7',
+        self.metadata={'model_version':'DSRI instances + rotated body review v8',
                        'inference_threshold':.35,'pretrained':True,'model_source':'YOLOv8-DSRI / AGPL-3.0',
                        'measurement_status':'automatic_estimate','stages':'1-5; hatchling validation pending'}
         self.metadata['body_width_method']=WIDTH_METHOD
@@ -590,10 +603,121 @@ class LocalInstanceSegmenter:
             cache[turn] = placed
         return cache[turn]
 
+    def recheck_large_bodies(self, view, candidates):
+        """Fit large larvae into a smaller input and verify with a rotated view."""
+        protected = [(c, contour_region(c)) for c in candidates]
+        seeds = []
+        for seed in self.predict(view, 640, .65):
+            mask = seed['mask']
+            area = np.count_nonzero(mask)
+            if not area:
+                continue
+            x, y = seed['offset']
+            h, w = mask.shape
+            if max(w, h) < .1 * min(view.shape[:2]):
+                continue
+            overlaps = []
+            for prior, region in protected:
+                common = intersection(seed, region)
+                other_area = np.count_nonzero(region['mask'])
+                if common > .2 * min(area, other_area):
+                    overlaps.append((prior, common / (area + other_area - common)))
+            if len(overlaps) > 1:
+                continue
+            review = None
+            if overlaps:
+                review, agreement = overlaps[0]
+                if review.counted or review.reason != 'low_confidence' or agreement < .65:
+                    continue
+            hsv = cv2.cvtColor(view[y:y+h, x:x+w], cv2.COLOR_BGR2HSV)[mask > 0]
+            if np.median(hsv[:, 1]) >= 85 or np.median(hsv[:, 2]) < 85:
+                continue
+            geometry = measure_mask(mask, (x, y), view.shape, minimum_aspect=3.5)
+            if geometry is not None and geometry.length_px is not None:
+                seeds.append((seed, review))
+        if not seeds:
+            return 0, 1
+
+        check = cv2.rotate(neutral_boost(view), cv2.ROTATE_90_CLOCKWISE)
+        confirmations = []
+        for p in self.predict(check, 640, .65):
+            _, top, right, _ = p['box']
+            confirmations.append(dict(offset=(top, view.shape[0]-right),
+                                      mask=np.rot90(p['mask']), score=p['score']))
+        accepted = []
+        for seed, review in seeds:
+            area = np.count_nonzero(seed['mask'])
+            if (review is not None and review.counted) or any(
+                    intersection(seed, p) > .2 * min(area, np.count_nonzero(p['mask']))
+                    for p in accepted):
+                continue
+            for other in confirmations:
+                common = intersection(seed, other)
+                union = area + np.count_nonzero(other['mask']) - common
+                if common < .75 * union or max(seed['score'], other['score']) < .8:
+                    continue
+                candidate = contour_candidate(seed['mask'], seed['offset'], reason='large_body_recheck')
+                candidate.counted = True
+                candidate.confidence = min(seed['score'], other['score'])
+                candidate.count_reason = candidate.reason
+                if review is None:
+                    candidates.append(candidate)
+                else:
+                    review.contour = candidate.contour
+                    review.confidence = candidate.confidence
+                    review.reason = review.count_reason = candidate.reason
+                    review.counted = True
+                accepted.append(seed)
+                break
+        return len(accepted), 2
+
+    def recheck_vetoed_group(self, view, seeds, candidates, cache):
+        """A colour cast can suppress a whole group in the texture model.
+
+        Require distinct, elongated whole-frame masks, each independently
+        reproduced under rotation. Never infer endpoints from this fallback.
+        """
+        if len(seeds) < 3:
+            return []
+        protected = [contour_region(c) for c in candidates]
+        added = []
+        for seed in seeds:
+            mask = seed['mask']
+            area = np.count_nonzero(mask)
+            h, w = mask.shape
+            if not area or max(w, h)**2 < 2 * area:
+                continue
+            if any(intersection(seed, q) > .15 * min(area, np.count_nonzero(q['mask']))
+                   for q in protected):
+                continue
+            x, y = seed['offset']
+            hsv = cv2.cvtColor(view[y:y+h, x:x+w], cv2.COLOR_BGR2HSV)[mask > 0]
+            if np.median(hsv[:, 1]) >= 120 or np.median(hsv[:, 2]) < 95:
+                continue
+            for other in self.rotated_proposals(view, 1, cache):
+                if other['score'] < .85:
+                    continue
+                common = intersection(seed, other)
+                union = area + np.count_nonzero(other['mask']) - common
+                if common < .9 * union:
+                    continue
+                candidate = contour_candidate(mask, (x, y), reason='group_texture_recheck')
+                candidate.counted = True
+                candidate.confidence = min(seed['score'], other['score'])
+                candidate.count_reason = candidate.reason
+                added.append(candidate)
+                protected.append(seed)
+                break
+        return added if len(added) >= 3 else []
+
     def recover_rotated_bodies(self, view, candidates, probability, cache):
         """Look for distinct pale bodies in sparse scenes with broken outlines."""
         counted = [c for c in candidates if c.counted]
-        if len(counted) >= 8 or not any(c.reason == 'fragmented' for c in counted):
+        # Replacing an ambiguous contour must not erase evidence that
+        # this is a scene with broken outlines.
+        fragmented = any(c.reason == 'fragmented' and (c.counted or c.count_reason == 'competing_fragment')
+                         for c in candidates)
+        if len(counted) >= 8 or not fragmented:
             return []
         protected = [(c, contour_region(c)) for c in candidates]
         added = []
@@ -658,7 +782,7 @@ class LocalInstanceSegmenter:
             return c.length_px is None and c.visible_length_px is None and c.width_px is None
 
         fragments = [c for c in candidates if c.counted and c.reason == 'fragmented'
-                     and unmeasured(c) and .6 <= c.confidence < .8]
+                     and c.length_px is None and c.width_px is None and .6 <= c.confidence < .8]
         if not fragments:
             return 0, 0
         pairs = []
@@ -691,8 +815,13 @@ class LocalInstanceSegmenter:
             common = intersection(a, b)
             return common / (np.count_nonzero(a['mask']) + np.count_nonzero(b['mask']) - common)
 
+        # A partial centreline is not evidence that the fragmented
+        # outline belongs to an animal. Only the stronger reflection and
+        # resolution check may replace a measured partial.
+        partial = prior.visible_length_px is not None
         matches = []
-        for turn in (1, 2):
+        turn = 0
+        for turn in (() if partial else (1, 2)):
             best = (0., 0.)
             for placed in self.rotated_proposals(view, turn, cache):
                 # A second plausible body must stay available for inspection.
@@ -700,18 +829,43 @@ class LocalInstanceSegmenter:
                     return 0, turn
                 best = max(best, (agreement(placed, body), placed['score']))
             if best[0] < .55:
-                return 0, turn
+                break
             matches.append(best)
-        if max(iou for iou, _ in matches) < .75 or max(score for _, score in matches) < .6:
+        reason = 'rotated_contour_recheck'
+        if len(matches) < 2:
+            # A quarter-turn may merge the pale body into adjacent food.
+            # Keep the original outline, requiring independent agreement
+            # after reflection and at a second network input resolution.
+            reason = 'reflected_contour_recheck'
+            extra = 0
+            for mirror, size, threshold in ((True, 960, .85), (False, 1024, .7)):
+                frame = cv2.flip(view, 1) if mirror else view
+                extra += 1
+                supported = False
+                for p in self.predict(frame, size, threshold):
+                    placed = p
+                    if mirror:
+                        _, top, right, _ = p['box']
+                        placed = dict(offset=(view.shape[1]-right, top), mask=p['mask'][:, ::-1])
+                    if agreement(placed, fragment) >= .5 and p['score'] >= .8:
+                        return 0, turn + extra
+                    if p['score'] >= threshold and agreement(placed, body) >= .65:
+                        supported = True
+                if not supported:
+                    return 0, turn + extra
+            turn += extra
+        elif max(iou for iou, _ in matches) < .75 or max(score for _, score in matches) < .6:
             return 0, 2
         prior.counted = False
         prior.count_reason = 'competing_fragment'
+        prior.visible_path = prior.visible_length_px = prior.visible_width_px = None
+        prior.visible_note = ''
         alternate.counted = True
-        alternate.reason = alternate.count_reason = 'rotated_contour_recheck'
-        return 1, 2
+        alternate.reason = alternate.count_reason = reason
+        return 1, turn
 
     def analyze(self,frame,settings,roi=None,*,adaptive_tiles=False):
-        """Opt in to scaled small-body tiles for offline comparisons only."""
+        """Scale small-body tiles only when explicitly requested."""
         settings.validate()
         effective=roi or automatic_camera_roi(frame)
         # Empty/dark inputs must not inherit the preceding frame's headcount,
@@ -725,6 +879,8 @@ class LocalInstanceSegmenter:
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
                         'thin_recheck_seeds':0,'thin_recheck_views':0,'thin_recheck_matches':0,
                         'rotated_body_matches':0,'rotated_body_extra_views':0,
+                        'large_recheck_matches':0,'large_recheck_views':0,
+                        'group_recheck_matches':0,'group_recheck_views':0,
                         'contour_recheck_views':0,'contour_replacements':0,
                         'edge_texture_views':0,'edge_texture_matches':0,
                         'local_contrast_views':0,'local_contrast_matches':0,
@@ -741,6 +897,7 @@ class LocalInstanceSegmenter:
         side=None
         clipped=[]
         edge_seeds=[]
+        vetoed=[]
         if small or detailed or max(view.shape[:2])>1152:
             side=(384 if detailed else 512) if small else (896 if detailed else 1152)
             if adaptive_tiles and small and not detailed:
@@ -783,7 +940,11 @@ class LocalInstanceSegmenter:
                 x,y=p['offset'];h,w=p['mask'].shape
                 values=probability[y:y+h,x:x+w][p['mask']>0]
                 if len(values) and np.median(values)>=.5:guarded.append(p)
-                elif len(values) and strong_edge_seed(view, p, values):edge_seeds.append(p)
+                elif len(values):
+                    if strong_edge_seed(view, p, values):
+                        edge_seeds.append(p)
+                    if p.get('source') == 'whole' and p['score'] >= .85:
+                        vetoed.append(p)
             proposals=guarded
         filtered=merge_views(proposals,view.shape)
         candidates=measure_proposals(filtered,view.shape,merged=True)
@@ -823,11 +984,18 @@ class LocalInstanceSegmenter:
             contrast, contrast_views = self.recheck_local_contrast(view, probability, protected)
             candidates.extend(contrast)
         feed_holds = hold_feed_fragments(view, candidates)
+        large_matches, large_views = (0, 0) if small else self.recheck_large_bodies(view, candidates)
+        views += large_views
         rotations = {}
         swaps, swap_views = self.recheck_competing_contours(view, candidates, rotations)
+        reused_rotations = len(rotations)
         rotated = self.recover_rotated_bodies(view, candidates, probability, rotations) if small else []
         candidates.extend(rotated)
-        views += checked + dark_views + contrast_views + len(rotations)
+        extra_rotations = len(rotations) - reused_rotations
+        group = self.recheck_vetoed_group(view, vetoed, candidates, rotations)
+        candidates.extend(group)
+        group_views = len(rotations) - reused_rotations - extra_rotations
+        views += checked + dark_views + contrast_views + swap_views + extra_rotations + group_views
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
             if c.path is not None:c.path=c.path+np.asarray(offset)
@@ -841,7 +1009,9 @@ class LocalInstanceSegmenter:
                                             'local_contrast_each_view':.8},
                         'visible_segment_count':visible_segment_count(candidates),
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
-                        'rotated_body_matches':sum(c.count_reason == 'rotated_body_recheck' for c in candidates),'rotated_body_extra_views':len(rotations)-swap_views,
+                        'rotated_body_matches':sum(c.count_reason == 'rotated_body_recheck' for c in candidates),'rotated_body_extra_views':extra_rotations,
+                        'large_recheck_matches':large_matches,'large_recheck_views':large_views,
+                        'group_recheck_matches':len(group),'group_recheck_views':group_views,
                         'contour_recheck_views':swap_views,'contour_replacements':swaps,
                         'edge_texture_views':edge_views,'edge_texture_matches':len(recovered),
                         'local_contrast_views':contrast_views,'local_contrast_matches':len(contrast),

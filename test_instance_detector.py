@@ -243,9 +243,9 @@ class InstanceTests(unittest.TestCase):
         first = [dict(box=(180,100,210,220), mask=np.ones((120,30), np.uint8), score=.53)]
         second = [dict(box=(180,180,300,210), mask=np.ones((30,120), np.uint8), score=.68)]
         engine.predict = lambda image, *_: first if image.shape[0] == 400 else second
-        prior.visible_length_px = 30
+        prior.length_px = 30
         self.assertEqual(engine.recheck_competing_contours(*args), (0, 0))
-        prior.visible_length_px = None
+        prior.length_px = None
         first.append(dict(box=(170,60,230,120), mask=np.ones((60,60), np.uint8), score=.72))
         self.assertEqual(engine.recheck_competing_contours(*args), (0, 1))
         first.pop()
@@ -325,6 +325,88 @@ class InstanceTests(unittest.TestCase):
                 engine.analyze(frame, Settings(ai_search=mode), roi, **options)
                 self.assertEqual(set(sizes), {expected})
                 self.assertEqual(engine.last_info['tile_side_px'], expected)
+
+    def test_reflection_and_resolution_must_agree_to_replace_partial(self):
+        from measurement import Candidate
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        view = np.full((300, 400, 3), 150, np.uint8)
+        fragment = Candidate(np.int32([[60,70],[119,70],[119,129],[60,129]]),
+                             None, None, 'fragmented', counted=True, confidence=.75,
+                             visible_length_px=44., visible_width_px=8., visible_note='partial')
+        body = Candidate(np.int32([[100,90],[219,90],[219,119],[100,119]]),
+                         None, None, 'low_confidence', counted=False, confidence=.55)
+        mask = np.ones((30, 120), np.uint8)
+        mirror = [dict(box=(180,90,300,120), mask=mask, score=.94)]
+        second = []
+        engine.predict = lambda image, size, threshold: mirror if size == 960 else second
+        args = (view, [fragment, body])
+        self.assertEqual(engine.recheck_competing_contours(*args), (0, 2))
+        self.assertEqual(fragment.visible_length_px, 44.)
+        second.append(dict(offset=(100,90), mask=mask, score=.75))
+        self.assertEqual(engine.recheck_competing_contours(*args), (1, 2))
+        self.assertEqual(body.count_reason, 'reflected_contour_recheck')
+        self.assertEqual(sum(c.counted for c in args[1]), 1)
+        self.assertIsNone(fragment.visible_length_px)
+        self.assertIsNone(fragment.visible_width_px)
+        self.assertIsNone(body.length_px)
+
+    def test_food_review_protects_confident_and_slender_partials(self):
+        from instance_detector import hold_feed_fragments
+        from measurement import Candidate
+        view = np.full((400, 480, 3), (65, 90, 110), np.uint8)
+        def box(w, h, confidence):
+            contour = np.int32([[10,10],[10+w,10],[10+w,10+h],[10,10+h]])
+            return Candidate(contour, None, None, 'fragmented', counted=True,
+                             confidence=confidence, visible_length_px=34., visible_width_px=10.)
+        peers = [box(200, 45, .85), box(210, 45, .87)]
+        for body in [box(32, 18, .9), box(40, 8, .7)]:
+            self.assertEqual(hold_feed_fragments(view, peers+[body]), 0)
+        crumb = box(32, 18, .7)
+        self.assertEqual(hold_feed_fragments(view, peers+[crumb]), 1)
+        self.assertIsNone(crumb.visible_length_px)
+        self.assertIsNone(crumb.visible_width_px)
+        self.assertFalse(crumb.counted)
+
+    def test_large_body_recheck_does_not_duplicate_or_measure(self):
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        view = np.full((360, 600, 3), 170, np.uint8)
+        mask = np.zeros((24, 180), np.uint8)
+        cv2.line(mask, (10,12), (169,12), 1, 16)
+        seed = dict(offset=(140,100), mask=mask, score=.9)
+        rotated = dict(box=(236,140,260,320), score=.81, mask=np.rot90(mask,3))
+        checks = []
+        engine.predict = lambda image, *_: [seed, seed] if image.shape == view.shape else checks
+        candidates = []
+        self.assertEqual(engine.recheck_large_bodies(view, candidates), (0, 2))
+        checks.append(rotated)
+        self.assertEqual(engine.recheck_large_bodies(view, candidates), (1, 2))
+        body, = candidates
+        self.assertTrue(body.counted)
+        self.assertEqual(body.count_reason, 'large_body_recheck')
+        self.assertIsNone(body.length_px)
+        self.assertEqual(engine.recheck_large_bodies(view, candidates), (0, 1))
+        body.counted = False
+        body.reason = 'possible_coin_rim'
+        self.assertEqual(engine.recheck_large_bodies(view, candidates), (0, 1))
+        body.reason = 'low_confidence'
+        self.assertEqual(engine.recheck_large_bodies(view, candidates), (1, 2))
+        self.assertEqual(len(candidates), 1)
+        self.assertTrue(body.counted)
+
+    def test_texture_veto_only_yields_to_a_distinct_confirmed_group(self):
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        view = np.full((300, 500, 3), (160, 175, 120), np.uint8)
+        mask = np.ones((18, 90), np.uint8)
+        seeds = [dict(mask=mask, offset=(30,y), score=.92) for y in (40,100,160)]
+        cache = {1: [dict(p) for p in seeds]}
+        self.assertFalse(engine.recheck_vetoed_group(view, seeds[:2], [], cache))
+        self.assertFalse(engine.recheck_vetoed_group(view, seeds[:2]+[seeds[0]], [], cache))
+        bodies = engine.recheck_vetoed_group(view, seeds, [], cache)
+        self.assertEqual(len(bodies), 3)
+        self.assertTrue(all(c.counted and c.length_px is None for c in bodies))
+        self.assertFalse(engine.recheck_vetoed_group(view, seeds, bodies[:1], cache))
+        cache[1][0]['score'] = .7
+        self.assertFalse(engine.recheck_vetoed_group(view, seeds, [], cache))
 
     def test_feed_review_preserves_small_larvae_and_measurements(self):
         from instance_detector import hold_feed_fragments

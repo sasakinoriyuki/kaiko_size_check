@@ -21,6 +21,58 @@ def confirmation(item, review_id, visibility='full'):
 
 
 class ReviewDetectorEvaluationTests(unittest.TestCase):
+    def test_empty_instar_metrics_are_unknown(self):
+        result = summarize_scores([])
+        self.assertEqual(result['images'], 0)
+        self.assertIsNone(result['recall'])
+        self.assertIsNone(result['precision'])
+        self.assertIsNone(result['mean_absolute_count_error'])
+
+    def test_classifier_ignores_unreviewed_anchors(self):
+        import torch
+        from types import SimpleNamespace
+        from review_detector_training import classifier_loss
+
+        row, col = torch.meshgrid(torch.arange(8), torch.arange(8), indexing='ij')
+        centers = torch.stack([col.flatten(), row.flatten()]).float() * 8 + 4
+        logits = torch.zeros((1, 1, 8, 8), requires_grad=True)
+        boxes = torch.cat([centers, torch.full_like(centers, 8)])[None]
+        head = SimpleNamespace(anchors=centers, strides=torch.ones(64))
+
+        class Detector:
+            model = [head]
+
+            def __call__(self, pixels):
+                return boxes, ([logits], None, None)
+
+        negatives = np.zeros((64, 64), bool)
+        negatives[4, 12] = True
+        loss, positive, negative = classifier_loss(
+            Detector(), np.zeros((64, 64, 3), np.uint8), [[0, 0, 8, 8]], negatives, 'cpu'
+        )
+        self.assertEqual((positive, negative), (1, 1))
+        loss.backward()
+        gradient = logits.grad.flatten()
+        self.assertLess(float(gradient[0]), 0)
+        self.assertGreater(float(gradient[1]), 0)
+        self.assertEqual(int(gradient[2:].count_nonzero()), 0)
+
+        logits.grad = None
+        loss, positive, negative = classifier_loss(
+            Detector(), np.zeros((64, 64, 3), np.uint8), [[0, 0, 16, 16]], negatives, 'cpu'
+        )
+        self.assertEqual((positive, negative), (4, 0))
+        loss.backward()
+        self.assertGreater(float(logits.grad.flatten()[0]), 0)
+
+        logits.grad = None
+        loss, positive, negative = classifier_loss(
+            Detector(), np.zeros((64, 64, 3), np.uint8), [], negatives, 'cpu'
+        )
+        self.assertEqual((positive, negative), (0, 1))
+        loss.backward()
+        self.assertEqual(int(logits.grad.count_nonzero()), 1)
+
     def test_right_total_can_hide_one_missed_animal_and_one_wrong_count(self):
         first, second, background = [animal((x, 10), i) for i, x in enumerate((10, 50, 90), 1)]
         second.counted = False
@@ -39,6 +91,34 @@ class ReviewDetectorEvaluationTests(unittest.TestCase):
         self.assertEqual(score['unmatched_counted_ids'], [2])
         self.assertEqual(score['matches'][0]['contour_iou'], 1.)
         self.assertEqual(summarize_scores([score])['full_length_estimates_on_partial_animals'], 1)
+
+    def test_detector_training_keeps_original_model_and_compares_separate_sources(self):
+        from instance_detector import MODEL_FILE
+        from review_learning import prepare
+        from review_detector_training import train_and_compare
+        from test_review_learning import reviewed
+
+        models = Path.cwd() / '_internal' / 'models'
+        detector = models / MODEL_FILE
+        if not detector.is_file() or not (models / 'kaiko_texture.pt').is_file():
+            self.skipTest('Requires the installed detector and texture model')
+        digest = hashlib.sha256(detector.read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory() as data:
+            reviewed(data, 'one', 90, 'aaaaaaaaaaa', '20260101')
+            folder, _ = prepare(data)
+            output = Path(data) / 'trial'
+            with self.assertRaises(ValueError):
+                train_and_compare(folder, models, output, steps=3, size=256)
+            self.assertFalse(output.exists())
+            reviewed(data, 'two', 110, 'bbbbbbbbbbb', '20260102')
+            folder, _ = prepare(data)
+            report = train_and_compare(folder, models, output, steps=3, size=256)
+            self.assertEqual(report['before']['overall']['images'], 1)
+            self.assertEqual(report['candidate']['overall']['reviewed_animals'], 1)
+            self.assertFalse(report['model_applied'])
+            self.assertTrue((output / 'candidate.pt').is_file())
+            self.assertTrue((output / 'detector_evaluation_standard.json').is_file())
+        self.assertEqual(hashlib.sha256(detector.read_bytes()).hexdigest(), digest)
 
     def test_signed_assets_compare_review_candidate_without_replacing_weights(self):
         from instance_detector import MODEL_FILE

@@ -233,6 +233,7 @@ class AIJob:
     prompt_points: tuple | None = None
     prompt_labels: tuple | None = None
     backend: str = "mobile_sam"
+    adaptive_tiles: bool = False
 
 
 class AIWorker:
@@ -324,7 +325,9 @@ class AIWorker:
                         self.engine = self.factory()
                     engine = self.engine
                 analysis_start = time.monotonic()
-                if job.prompt_points is None:
+                if job.backend == 'instance' and job.adaptive_tiles:
+                    candidates, device = engine.analyze(job.frame, job.settings, job.roi, adaptive_tiles=True)
+                elif job.prompt_points is None:
                     candidates, device = engine.analyze(job.frame, job.settings, job.roi)
                 else:
                     candidates, device = engine.prompt(
