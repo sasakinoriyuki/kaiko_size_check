@@ -414,15 +414,91 @@ class LocalInstanceSegmenter:
         if not seeds:
             return [], 1
 
-        rotated = cv2.rotate(inverted, cv2.ROTATE_90_CLOCKWISE)
+        return self.confirm_dark_masks(inverted, seeds, existing, 'dark_body_recheck')
+
+    def recheck_local_contrast(self, view, probability, existing):
+        """Last resort for a zero count. Look for dark bodies narrower than the background filter."""
+        gray = cv2.cvtColor(view, cv2.COLOR_BGR2GRAY)
+        saturation = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)[:, :, 1]
+        short = min(gray.shape)
+        if short < 160 or not np.any(gray < 90):
+            return [], 0
+        neutral = np.mean((gray >= 120) & (saturation < 55)) >= .5
+        if neutral:
+            source = gray
+            size = round(short / 24) | 1
+        else:
+            # Emphasize cool dark bodies against green leaves. Use
+            # signed differences so blue highlights cannot wrap around.
+            blue, green, red = cv2.split(view.astype(np.float32))
+            foliage = (green - blue > 20) & (green - red > 10)
+            if np.mean(foliage) < .1:
+                return [], 0
+            source = 2 * green - blue
+            size = round(short / 40) | 1
+        # Bound the cost of the elliptical filter for high-resolution stills.
+        size = min(size, 51)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+        contrast = cv2.morphologyEx(source, cv2.MORPH_BLACKHAT, kernel)
+        if contrast.max() < 30:
+            return [], 0
+        enhanced = cv2.normalize(contrast, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
+        image = cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
+        seeds = []
+        for proposal in self.predict(image, 960, .8):
+            mask = proposal['mask']
+            x, y = proposal['offset']
+            h, w = mask.shape
+            if max(w, h) > .22 * short or not mask.any():
+                continue
+            body = mask > 0
+            if np.median(gray[y:y+h, x:x+w][body]) >= 90:
+                continue
+            if neutral:
+                if (np.median(saturation[y:y+h, x:x+w][body]) >= 55
+                        or np.median(probability[y:y+h, x:x+w][body]) < .8):
+                    continue
+            else:
+                # Check the immediate surroundings in the original image.
+                # Leaf veins, holes and shadows also respond to black-hat.
+                if np.median(saturation[y:y+h, x:x+w][body]) >= 100:
+                    continue
+                pad = size // 2
+                x0, y0 = max(0, x-pad), max(0, y-pad)
+                region = view[y0:y+h+pad, x0:x+w+pad]
+                local = np.zeros(region.shape[:2], np.uint8)
+                local[y-y0:y-y0+h, x-x0:x-x0+w] = body
+                ring = cv2.dilate(local, kernel) > local
+                if not ring.any():
+                    continue
+                b, g, r = np.median(region[ring], axis=0)
+                db, dg, _ = np.median(region[local > 0], axis=0)
+                if g - b < 20 or g - r < 10 or g - dg < 25 or (g - b) - (dg - db) < 15:
+                    continue
+            geometry = measure_mask(mask, (x, y), view.shape, minimum_aspect=4.)
+            if geometry is not None and geometry.length_px is not None:
+                seeds.append(proposal)
+
+        if not seeds:
+            return [], 1
+        added, calls = self.confirm_dark_masks(image, seeds, existing, 'local_contrast_recheck',
+                                               confidence=.8, min_iou=.85)
+        # The texture model is unreliable on leaves. Require a second
+        # separate body with its own rotated confirmation on that background.
+        if not neutral and len(added) < 2:
+            return [], calls
+        return added, calls
+
+    def confirm_dark_masks(self, image, seeds, existing, reason, confidence=.6, min_iou=.75):
+        rotated = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
         confirmations = []
-        for proposal in self.predict(rotated, 960, .6):
+        for proposal in self.predict(rotated, 960, confidence):
             _, y, right, _ = proposal['box']
             confirmations.append({'mask': np.rot90(proposal['mask']),
-                                  'offset': (y, view.shape[0] - right), 'score': proposal['score']})
+                                  'offset': (y, image.shape[0] - right), 'score': proposal['score']})
 
-        # Shadows and food can look like larvae after inversion. Keep only
-        # stable masks, and never infer head or tail from the inverted image.
+        # Shadows and food can look like larvae after enhancement. Keep only
+        # stable masks, and never infer head or tail from the enhanced image.
         added = []
         protected = list(existing)
         for seed in seeds:
@@ -433,12 +509,12 @@ class LocalInstanceSegmenter:
             for other in confirmations:
                 common = intersection(seed, other)
                 union = area + np.count_nonzero(other['mask']) - common
-                if common < .75 * union or max(seed['score'], other['score']) < .75:
+                if common < min_iou * union or max(seed['score'], other['score']) < .75:
                     continue
-                candidate = contour_candidate(seed['mask'], seed['offset'], reason='dark_body_recheck')
+                candidate = contour_candidate(seed['mask'], seed['offset'], reason=reason)
                 candidate.confidence = min(seed['score'], other['score'])
                 candidate.counted = True
-                candidate.count_reason = 'dark_body_recheck'
+                candidate.count_reason = reason
                 added.append(candidate)
                 protected.append(seed)
                 break
@@ -452,10 +528,12 @@ class LocalInstanceSegmenter:
         self.last_info={'effective_roi':list(effective),'small_body_search':False,
                         'measurement_status':'automatic_estimate','detected_count':0,
                         'measurable_count':0,'confidence_threshold':.35,'inference_views':0,
-                        'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85},
+                        'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85,
+                                            'local_contrast_each_view':.8},
                         'visible_segment_count':0,
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
                         'thin_recheck_seeds':0,'thin_recheck_views':0,'thin_recheck_matches':0,
+                        'local_contrast_views':0,'local_contrast_matches':0,
                         'possible_coin_rims':0,'dark_recheck_views':0,'dark_recheck_matches':0,
                         'tile_edge_review_regions':0,'tile_edge_recheck_views':0,'tile_edge_recheck_matches':0,
                         **assign_instance_ids([])}
@@ -534,7 +612,11 @@ class LocalInstanceSegmenter:
             candidates.append(candidate)
         dark, dark_views = self.recheck_dark_bodies(view, probability, protected) if small else ([], 0)
         candidates.extend(dark)
-        views += checked + dark_views
+        contrast, contrast_views = [], 0
+        if small and not any(c.counted for c in candidates):
+            contrast, contrast_views = self.recheck_local_contrast(view, probability, protected)
+            candidates.extend(contrast)
+        views += checked + dark_views + contrast_views
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
             if c.path is not None:c.path=c.path+np.asarray(offset)
@@ -544,9 +626,11 @@ class LocalInstanceSegmenter:
                         'measurement_status':'automatic_estimate','detected_count':len(candidates),
                         'measurable_count':sum(c.length_px is not None for c in candidates),
                         'confidence_threshold':.35,'inference_views':views,
-                        'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85},
+                        'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85,
+                                            'local_contrast_each_view':.8},
                         'visible_segment_count':visible_segment_count(candidates),
                         'visible_segment_policy':'longest_continuous_piece; full-length means exclude partials',
+                        'local_contrast_views':contrast_views,'local_contrast_matches':len(contrast),
                         'possible_coin_rims':rim_holds,'dark_recheck_views':dark_views,'dark_recheck_matches':len(dark),
                         'tile_edge_review_regions':len(edge_reviews)-confirmed,
                         'tile_edge_recheck_views':checked,'tile_edge_recheck_matches':confirmed,

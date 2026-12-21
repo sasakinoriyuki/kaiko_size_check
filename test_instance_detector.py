@@ -105,6 +105,7 @@ class InstanceTests(unittest.TestCase):
             candidates, _ = engine.analyze(frame, Settings(), roi)
         self.assertEqual(engine.last_info['dark_recheck_views'], 2)
         self.assertEqual(engine.last_info['dark_recheck_matches'], 1)
+        self.assertEqual(engine.last_info['local_contrast_views'], 0)
         self.assertEqual(engine.last_info['estimated_count'], 1)
         body, = candidates
         self.assertEqual(body.count_reason, 'dark_body_recheck')
@@ -118,6 +119,79 @@ class InstanceTests(unittest.TestCase):
         engine.predict = lambda *args: [original]
         self.assertEqual(engine.recheck_dark_bodies(view, probability, []), ([], 2))
         self.assertEqual(engine.recheck_dark_bodies(255 - view, probability, []), ([], 0))
+
+    def test_local_contrast_fallback_only_counts_confirmed_bodies_without_sizes(self):
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        engine.device = 'test'
+        engine.texture_model = object()
+        frame = np.full((440, 580, 3), 160, np.uint8)
+        roi = (50, 20, 550, 420)
+        mask = np.zeros((16, 80), np.uint8)
+        cv2.line(mask, (8, 8), (71, 8), 1, 8)
+        frame[130:146, 170:250][mask > 0] = 45
+        original = {'mask': mask, 'score': .90, 'offset': (120, 110),
+                    'box': (120, 110, 200, 126)}
+        rotated = {'mask': np.rot90(mask, 3), 'score': .87, 'offset': (274, 120),
+                   'box': (274, 120, 290, 200)}
+        probability = np.ones((400, 500), np.float32)
+
+        def predict(image, size=960, confidence=.35):
+            if confidence != .8:
+                return []
+            if image.shape[:2] == (500, 400):
+                self.assertEqual(image[150, 281, 0], 255)
+                return [rotated]
+            self.assertEqual(image[118, 150, 0], 255)
+            return [original, original]
+
+        engine.predict = predict
+        with patch('silkworm_scratch.predict', return_value=probability):
+            candidates, _ = engine.analyze(frame, Settings(), roi)
+        self.assertEqual(engine.last_info['local_contrast_views'], 2)
+        self.assertEqual(engine.last_info['local_contrast_matches'], 1)
+        self.assertEqual(engine.last_info['estimated_count'], 1)
+        body, = candidates
+        self.assertEqual(body.count_reason, 'local_contrast_recheck')
+        self.assertEqual(cv2.boundingRect(body.contour.astype(np.int32))[:2], (174, 134))
+        self.assertIsNone(body.length_px)
+        self.assertIsNone(body.visible_length_px)
+        self.assertIsNone(body.width_px)
+        view = frame[20:420, 50:550]
+        self.assertEqual(engine.recheck_local_contrast(view, probability, [original]), ([], 2))
+        self.assertEqual(engine.recheck_local_contrast(view, probability * 0, []), ([], 1))
+        engine.predict = lambda *args: [original]
+        self.assertEqual(engine.recheck_local_contrast(view, probability, []), ([], 2))
+        view[110:126, 120:200][mask > 0] = (20, 50, 80)
+        self.assertEqual(engine.recheck_local_contrast(view, probability, []), ([], 1))
+        engine.analyze(frame * 0, Settings())
+        self.assertEqual(engine.last_info['local_contrast_matches'], 0)
+        self.assertEqual(engine.last_info['local_contrast_views'], 0)
+
+    def test_leaf_recheck_needs_two_distinct_dark_bodies_on_local_green_background(self):
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        view = np.full((480, 640, 3), (60, 120, 85), np.uint8)
+        probability = np.zeros(view.shape[:2], np.float32)
+        mask = np.zeros((14, 72), np.uint8)
+        cv2.line(mask, (7, 7), (64, 7), 1, 8)
+        proposals, confirmations = [], []
+        for x in (120, 240):
+            view[150:164, x:x+72][mask > 0] = (40, 48, 39)
+            proposals.append({'mask': mask, 'score': .88, 'offset': (x, 150)})
+            confirmations.append({'mask': np.rot90(mask, 3), 'score': .85,
+                                  'box': (316, x, 330, x+72)})
+        engine.predict = lambda image, *_: proposals if image.shape == view.shape else confirmations
+        added, calls = engine.recheck_local_contrast(view, probability, [])
+        self.assertEqual((len(added), calls), (2, 2))
+        self.assertTrue(all(c.counted and c.length_px is None for c in added))
+        self.assertEqual(engine.recheck_local_contrast(view, probability, [proposals[0]]), ([], 2))
+        confirmations.pop()
+        self.assertEqual(engine.recheck_local_contrast(view, probability, []), ([], 2))
+        # Two identical masks do not constitute a group.
+        proposals[1] = proposals[0]
+        self.assertEqual(engine.recheck_local_contrast(view, probability, []), ([], 2))
+        view[130:184, 100:210] = (85, 85, 85)
+        view[150:164, 120:192][mask > 0] = 40
+        self.assertEqual(engine.recheck_local_contrast(view, probability, []), ([], 1))
 
     def test_clipped_silver_rim_only_holds_fragment_tracing_arc(self):
         from instance_detector import hold_rim_fragments
