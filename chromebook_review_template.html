@@ -1,0 +1,294 @@
+<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>蚕チェック｜追加候補の確認</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef3f0;color:#183d36;font:14px/1.5 system-ui,"Yu Gothic UI",sans-serif}
+main{margin:auto;max-width:1550px;padding:12px 18px}header,nav,.flex,footer{display:flex;gap:8px;align-items:center;flex-wrap:wrap}header,nav,footer{justify-content:space-between}
+h1{font-size:21px;margin:0}button,select{color:inherit;font:inherit;cursor:pointer;border:1px solid #c5d6ce;background:white;border-radius:7px;min-height:36px;padding:6px 11px;font-weight:550}
+button:hover:not(:disabled){border-color:#188862;background:#e3f7ed}button:disabled{opacity:.43;cursor:auto}button:focus-visible,select:focus-visible{outline:3px solid #eaae31}
+button.pri{background:#12674e;color:white;border-color:#12674e}button.pri:hover:not(:disabled){background:#0c513c}
+button.warn{color:#a5392c}small{color:#50685f;font-size:12px}#tally{background:#d8eae1;border-radius:6px;padding:5px 9px;font-weight:650}nav{margin:10px 0}
+article{display:grid;grid-template-columns:minmax(0,1fr) 228px;gap:12px;align-items:start}
+#board{position:relative;overflow:auto;background:#182b27;border-radius:9px;max-height:calc(100vh - 192px);min-height:220px;overscroll-behavior:contain}
+canvas{display:block;width:100%;height:auto;cursor:crosshair;touch-action:pan-x pan-y}
+aside{background:white;border-radius:10px;border:1px solid #d7e1db;padding:12px;display:grid;gap:7px}
+aside button{text-align:left;width:100%}aside .pri{text-align:center}#selection{font-size:16px;font-weight:700}aside .flex{justify-content:space-between}
+hr{border:0;border-top:1px solid #e0e9e3;width:100%;margin:2px 0}
+#status{background:#dfeee7;border-radius:6px;padding:8px 12px;margin:8px 0;min-height:37px}
+#status.alert{background:#fff1d7;color:#7a4005}
+#saveState{color:#825016}#hint{font-size:13px;line-height:1.65}#hint b{font-weight:650}
+#legend{display:flex;flex-wrap:wrap;gap:12px;font-size:13px;margin-top:6px}#legend span:before{content:"";display:inline-block;background:var(--clr);border:1px solid #2a454c50;width:10px;height:10px;border-radius:3px;margin-right:5px}
+label{cursor:pointer}input{accent-color:#12674e}kbd{font:12px system-ui;background:#eff3ef;padding:2px 5px;border-radius:3px;margin-right:5px;color:#44625c}
+dialog{color:#153e32;border:0;border-radius:13px;max-width:min(450px,94vw);padding:22px}dialog::backdrop{background:#0c2725aa}dialog h2{font-size:18px;margin-top:0}dialog .flex{justify-content:flex-end}
+details{padding:9px 0}summary{font-weight:650;cursor:pointer}#read{display:none}
+@media(max-height:780px){aside{gap:5px;padding:9px}aside button{min-height:31px;padding:4px 9px}main{padding:8px 12px}nav{margin:7px 0}#board{max-height:calc(100vh - 173px)}}
+@media(max-width:860px){article{grid-template-columns:1fr}aside{grid-template-columns:1fr 1fr}aside hr{display:none}#hint,#selection{grid-column:1/-1}main{padding:7px}#board{max-height:65vh}nav{gap:6px}button,select{padding:5px 8px}#status{margin:5px 0}}
+</style></head><body>
+<main>
+<header><div class="flex"><h1>蚕チェック</h1><span id="tally">写真の確認</span><small>オフライン版</small></div>
+<div class="flex"><small id="saveState">閉じる前に保存してください</small><button id="load">続きから開く</button><input type="file" accept=".json,application/json" id="read"><button id="save" class="pri">修正データを保存 ↓</button></div></header>
+<nav><div class="flex"><button id="prev" aria-label="前の写真">←</button><select id="pick" aria-label="写真"></select><button id="next" aria-label="次の写真">→</button><label>齢 <select id="age"><option value="auto">自動</option><option value="1">1齢</option><option value="2">2齢</option><option value="3">3齢</option><option value="4">4齢</option><option value="5">5齢</option><option value="unknown">不明・混在</option></select></label></div>
+<div class="flex"><label><input type="checkbox" id="show" checked> 輪郭</label><button id="less" aria-label="縮小">－</button><button id="fit">100%</button><button id="more" aria-label="拡大">＋</button><button id="undo">↶ 戻す</button></div></nav>
+<article><div>
+<div id="board"><canvas width="1920" height="1080" id="view" aria-label="蚕の写真。輪郭の内側を押して選択できます"></canvas></div>
+<div id="legend"><span style="--clr:#38bdf8">自動候補</span><span style="--clr:#ffd343">選択中</span><span style="--clr:#45dd89">確認・修正済み</span><span style="--clr:#ff9843">橙の点線は提案のみ</span><b id="num"></b></div>
+<div role="status" id="status">画像の準備中です。ダウンロード後にChromeで開いてください。</div>
+</div>
+<aside>
+<div id="selection">候補を選択</div>
+<button id="suggest" hidden>追加候補を見る</button><button id="cycle">次の未確認候補</button>
+<button id="full"><kbd>1</kbd>全身が見える</button>
+<button id="partial"><kbd>2</kbd>重なり・見切れ</button>
+<button id="unknown"><kbd>3</kbd>蚕だが全身か不明</button>
+<button id="remove" class="warn">誤検出を削除</button><hr>
+<button id="add">＋ 見逃した蚕を囲む</button>
+<button id="redraw">選択した輪郭を描き直す</button>
+<button id="apply" class="pri" hidden>輪郭を確定</button>
+<button id="cancel" hidden>描画を中止</button>
+<hr><div id="hint">青は残すと頭数に入ります。橙は選んで1・2・3を押すまで入りません。</div>
+<button id="done" class="pri">この写真を完了</button>
+</aside></article>
+<footer><details><summary>使い方・保存と再開</summary>
+<ol><li>橙の点線は追加候補です。蚕なら内側を押し、1・2・3のどれかを選ぶと追加できます。違う場合はそのままにしてください。正確な輪郭でない場合は追加後に描き直せます。</li><li>青い線を押して選択します。餌などは「誤検出を削除」で消します。拡大後は２本指でスクロールできます。</li>
+<li>見逃した蚕は外周を順にクリックし、Enterで閉じます。隠れた体は推測せず、見える部分だけを囲みます。途中の点は「戻す」で消せます。</li>
+<li>「この写真を完了」で、残した候補すべてが確認済みになります。写真を飛ばす時は矢印を使います。完了後の変更は下書きに戻ります。</li>
+<li>「修正データを保存」で、写真を含まないJSONがダウンロードされます。途中でも保存でき、次回はこのHTMLを開いて「続きから開く」で最新のJSONを選択します。自動保存はありません。</li>
+<li>完了した写真があれば最新のJSONだけを元のチャットに添付してください。画像はもう一度送る必要がありません。</li></ol>
+<p>N で次の未確認候補、1・2・3で見え方を指定、Delete で削除、Ctrl+Z で戻す、Esc で描画を中止できます。</p></details><small> 写真を含むため非公開で保管してください</small></footer>
+</main>
+<dialog id="confirm"><h2>写真全体を確認しましたか？</h2><p id="confirmText"></p><div class="flex"><button id="back">確認に戻る</button><button id="approve" class="pri">確認済みにする</button></div></dialog>
+<script>
+'use strict';
+const frames=/* PRIVATE_FRAMES */[];
+const $=id=>document.getElementById(id), board=$('board'), canvas=$('view'), ctx=canvas.getContext('2d');
+const fresh=()=>frames.map(f=>({key:f.key,age:'auto',done:false,edits:[],added:[]}));
+let all=fresh(), at=0, sel=null, sketch=null, replace=null, zoom=1, dirty=false, source, ready=false;
+const state=()=>all[at], frame=()=>frames[at], hist=frames.map(()=>[]);
+const vis={full:'全身',partial:'重なり・見切れ',unknown:'全身か不明'};
+const msg=(s,warn=false)=>{$('status').textContent=s;$('status').className=warn?'alert':''};
+function objects(){
+ let s=state(), a=frame().base.map((p,i)=>({id:'m'+i,p,v:null}));
+ for(let e of s.edits){if(e.del)a[e.i]=null;else{if(e.p)a[e.i].p=e.p;a[e.i].v=e.v}}
+ return a.filter(Boolean).concat(s.added)
+}
+function suggestions(){
+ if(state().done)return [];
+ const ids=new Set(state().added.map(o=>o.id));
+ return frame().hints.map((p,i)=>({id:'h'+i,key:'a00'+i,p})).filter(o=>!ids.has(o.key))
+}
+function selected(){return objects().find(o=>o.id===sel)||suggestions().find(o=>o.id===sel)}
+$('suggest').onclick=()=>{
+ const a=suggestions();
+ if(!ready||sketch||!a.length)return;
+ const o=a[(a.findIndex(t=>t.id===sel)+1)%a.length];
+ sel=o.id;$('show').checked=true;focusOutline(o);
+ msg('蚕なら1・2・3で追加。違う場合はそのまま次へ進めます。');update()
+};
+function focusOutline(o){
+ const x=o.p.map(t=>t[0]),y=o.p.map(t=>t[1]);
+ board.scrollTo((Math.max(...x)+Math.min(...x))/3840*canvas.clientWidth-board.clientWidth/2,(Math.max(...y)+Math.min(...y))/2160*canvas.clientHeight-board.clientHeight/2)
+}
+function mark(){dirty=true;$('saveState').textContent='未保存の変更があります'}
+function change(fn){
+ const s=state();hist[at].push(JSON.stringify(s));if(hist[at].length>70)hist[at].shift();
+ s.done=false;fn(s);mark()
+}
+function setObj(id,action){
+ change(s=>{
+ if(id[0]==='m'){
+   let i=Number(id.slice(1)),e=s.edits.find(t=>t.i===i);
+   if(!e){e={i,v:null};s.edits.push(e)}
+   if(action.del){s.edits=s.edits.filter(t=>t!==e);s.edits.push({i,del:true})}
+   else Object.assign(e,action);
+ }else if(action.del)s.added=s.added.filter(t=>t.id!==id);
+ else Object.assign(s.added.find(t=>t.id===id),action)
+ })
+}
+function draw(){
+ if(!ready)return;
+ ctx.drawImage(source,0,0);
+ const u=canvas.width/Math.max(1,canvas.clientWidth);
+ function line(p,color,close){
+  ctx.beginPath();p.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));
+  if(close)ctx.closePath();ctx.lineJoin='round';ctx.lineWidth=3.5*u;ctx.strokeStyle='#001a21ad';ctx.stroke();
+  ctx.strokeStyle=color;ctx.lineWidth=1.9*u;ctx.stroke()
+ }
+ if($('show').checked) {
+  if(!sketch){
+   ctx.setLineDash([5*u,3*u]);
+   for(const s of suggestions())line(s.p,s.id===sel?'#ffdc44':'#ff9843',true);
+   ctx.setLineDash([])
+  }
+  const a=objects().sort((l,r)=>Number(l.id===sel)-Number(r.id===sel));
+  for(let o of a){
+   if(sketch && replace===o.id)continue;
+   line(o.p,o.id===sel?'#ffdc44':o.v||state().done?'#53ff98':'#43d5ff',true);
+   if(o.id===sel){ctx.fillStyle='#ffdd4440';ctx.fill()}
+  }
+ }
+ if(sketch){
+  line(sketch,'#ff71bc',false);
+  sketch.forEach(([x,y],i)=>{ctx.beginPath();ctx.arc(x,y,(i?2.5:4)*u,0,7);ctx.fillStyle=i?'white':'#ff72bc';ctx.fill()})
+ }
+}
+function update(){
+ const a=objects(),o=selected(),s=state(), k=a.filter(m=>!m.v).length;
+ $('tally').textContent=all.filter(r=>r.done).length+' / '+frames.length+' 枚 完了';
+ $('num').textContent='候補 '+a.length+'件'+(s.done?'　確認済み':'');
+ $('selection').textContent=o?'候補 '+(a.findIndex(m=>m.id===sel)+1)+(o.v?'　'+vis[o.v]:''):'候補を選択';
+ const count=suggestions().length;
+ $('suggest').hidden=!count;$('suggest').disabled=!!sketch||!ready;
+ $('suggest').textContent='橙の追加候補を見る（'+count+'）';
+ if(o?.key)$('selection').textContent='追加候補・まだ未採用';
+ $('cycle').textContent=s.done?'確認済み':'次の未確認候補（'+k+'）';
+ $('age').options[0].textContent='推定 '+frame().age+'齢';$('age').value=s.age;
+ $('pick').replaceChildren(...all.map((r,i)=>new Option((i+1)+' / '+frames.length+'　'+frames[i].age+'齢　'+(r.done?'完了':r.added.length||r.edits.length||r.age!=='auto'?'下書き':'未完了'),i)));$('pick').value=at;
+ for(let id of ['remove','redraw','full','partial','unknown'])$(id).disabled=!o||!!sketch||!ready;
+ for(let id of ['next','prev','pick','age','add','done','load','save'])$(id).disabled=!!sketch||!ready;
+ $('cycle').disabled=!!sketch||!ready||!k||s.done;
+ if(o?.key){$('remove').disabled=true;$('redraw').disabled=true}
+ $('done').disabled||=s.done;
+ $('done').textContent=s.done?'確認済み':'この写真を完了';
+ $('undo').disabled=sketch?!sketch.length:!hist[at].length;
+ $('apply').hidden=$('cancel').hidden=!sketch;$('apply').disabled=!sketch||sketch.length<3;
+ $('less').disabled=zoom<=1;$('more').disabled=zoom>=6;$('fit').textContent=Math.round(zoom*100)+'%';
+ draw()
+}
+function openPhoto(i){
+ if(sketch)return;at=(i+frames.length)%frames.length;sel=null;ready=false;zoom=1;
+ canvas.style.width='100%';board.scrollTo(0,0);$('show').checked=true;
+ ctx.clearRect(0,0,1920,1080);const current=source=new Image();
+ source.onload=()=>{if(source!==current)return;ready=true;update();msg(state().done?'完了済みです。変更した場合はもう一度完了してください。':'青い線の内側を押して選択。見逃しは「＋ 見逃した蚕を囲む」から追加できます。')};
+ source.onerror=()=>msg('写真を読み込めませんでした。ファイルを再度開いてください。',true);
+ source.src='data:image/jpeg;base64,'+frame().img;update()
+}
+function scale(z){
+ const x=(board.scrollLeft+board.clientWidth/2)/canvas.clientWidth,y=(board.scrollTop+board.clientHeight/2)/canvas.clientHeight;
+ zoom=Math.min(6,Math.max(1,z));canvas.style.width=zoom*100+'%';update();
+ board.scrollTo(x*canvas.clientWidth-board.clientWidth/2,y*canvas.clientHeight-board.clientHeight/2)
+}
+
+function cycle(){
+ if(!ready||sketch||state().done)return;
+ let a=objects(),i=a.findIndex(o=>o.id===sel);
+ const o=a.slice(i+1).concat(a.slice(0,i+1)).find(t=>!t.v);
+ sel=o?.id||null;
+ if(o){
+  $('show').checked=true;
+  focusOutline(o);
+  msg('黄色の候補を確認してください。')
+ }else msg('未確認候補はありません。画像全体の見逃しも確認してください。');
+ update()
+}
+function contains(poly,x,y){
+ let hit=false;
+ for(let i=0,j=poly.length-1;i<poly.length;j=i++){
+  let [a,b]=poly[i],[c,d]=poly[j];
+  if((b>y)!==(d>y)&&x<(c-a)*(y-b)/(d-b)+a)hit=!hit
+ }
+ return hit
+}
+canvas.onclick=e=>{
+ if(!ready)return;
+ const rect=canvas.getBoundingClientRect(),x=Math.min(1919,Math.max(0,Math.floor((e.clientX-rect.left)/rect.width*1920))),y=Math.min(1079,Math.max(0,Math.floor((e.clientY-rect.top)/rect.height*1080)));
+ if(sketch){sketch.push([x,y]);msg(sketch.length+'点　外周に沿ってクリックし、最後に「輪郭を確定」を押します。')}
+ else if($('show').checked){
+  const hits=objects().concat(suggestions()).filter(o=>contains(o.p,x,y));
+  sel=hits.length?hits[(hits.findIndex(t=>t.id===sel)+1)%hits.length].id:null;
+  msg(selected()?.key?'蚕なら1・2・3で追加。違う場合はそのまま次へ。':sel?'黄色の候補を選びました。重なった場所はもう一度押すと選択を切り替えられます。':'候補の内側を押すか、「次の未確認候補」を押してください。')
+ }update()
+};
+function visibility(v){
+ const o=selected();if(!o||sketch||!ready)return;
+ if(o.key){
+  change(s=>s.added.push({id:o.key,p:o.p,v}));sel=o.key;
+  update();msg('蚕を1頭追加しました。必要なら輪郭を描き直してください。');return
+ }
+ setObj(sel,{v});cycle()
+}
+function start(redraw){
+ if(sketch||!ready||(redraw&&!sel))return;
+ replace=redraw?sel:null;sketch=[];$('show').checked=true;
+ msg('蚕の外周を順番にクリックし、3点以上で囲みます。Enterで確定、Escで中止します。');update()
+}
+function polygon(p){
+ return Array.isArray(p)&&p.length>=3&&p.length<=50000&&p.every(q=>Array.isArray(q)&&q.length===2&&Number.isInteger(q[0])&&Number.isInteger(q[1])&&q[0]>=0&&q[0]<1920&&q[1]>=0&&q[1]<1080)
+ &&Math.abs(p.reduce((s,[x,y],i)=>{const [a,b]=p[(i+1)%p.length];return s+x*b-y*a},0))>=2
+}
+function finish(){
+ if(!sketch)return;
+ if(!polygon(sketch)){msg('3点以上で蚕の体を囲んでください。',true);return}
+ if(replace)setObj(replace,{p:sketch,v:selected().v||'unknown'});
+ else{sel='a'+crypto.getRandomValues(new Uint32Array(2)).join('');change(s=>s.added.push({id:sel,p:sketch,v:'unknown'}))}
+ sketch=null;replace=null;update();msg('輪郭を記録しました。全身か部分か分かれば選んでください。')
+}
+function undo(){
+ if(sketch){sketch.pop();update();return}
+ if(!hist[at].length)return;
+ all[at]=JSON.parse(hist[at].pop());mark();sel=null;update();msg('直前の変更を戻しました。')
+}
+$('age').onchange=()=>{change(s=>s.age=$('age').value);update()};
+$('pick').onchange=()=>openPhoto(+$('pick').value);
+$('next').onclick=()=>openPhoto(at+1);$('prev').onclick=()=>openPhoto(at-1);
+$('show').onchange=draw;$('more').onclick=()=>scale(zoom*1.5);$('less').onclick=()=>scale(zoom/1.5);$('fit').onclick=()=>scale(1);
+$('cycle').onclick=cycle;$('undo').onclick=undo;
+for(let v of Object.keys(vis))$(v).onclick=()=>visibility(v);
+$('remove').onclick=()=>{if(!sel||sketch||selected()?.key)return;setObj(sel,{del:true});sel=null;update();msg('候補を削除しました。「戻す」で取り消せます。')};
+$('add').onclick=()=>start(false);$('redraw').onclick=()=>start(true);$('apply').onclick=finish;
+$('cancel').onclick=()=>{sketch=null;replace=null;update();msg('描画を中止しました。')};
+$('done').onclick=()=>{
+ let a=objects(),n=a.filter(o=>!o.v).length;
+ $('confirmText').textContent='写真 '+(at+1)+' の'+a.length+'件すべてを蚕として確定します。'+(n?'未確認の青い候補が'+n+'件あり、これらも含まれます。':'')+'橙の点線は含まれません。見逃しや餌の誤検出も確認してください。';
+ $('confirm').showModal()
+};
+$('back').onclick=()=>$('confirm').close();
+$('approve').onclick=()=>{
+ $('confirm').close();change(s=>s.done=true);sel=null;
+ const index=all.findIndex((s,i)=>i>at&&!s.done);
+ if(index!==-1)openPhoto(index);else{update();msg('確認済みにしました。「修正データを保存」でファイルをダウンロードしてください。')}
+};
+function exportData(){
+ const blob=new Blob([JSON.stringify({format:'kaiko-annotation-v1',position:at,frames:all})],{type:'application/json'});
+ const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='kaiko-review-next-'+new Date().toISOString().replace(/[-:]/g,'').slice(0,15)+'.json';
+ document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000);dirty=false;
+ $('saveState').textContent='ダウンロードを確認してください';
+ msg('ファイルアプリで '+a.download+' を確認してください。'+(all.some(t=>t.done)?'このJSONを元のチャットに添付できます。':'完了した写真はまだありません。下書きとして再開できます。'))
+}
+$('save').onclick=exportData;
+function parseProgress(data){
+ if(data.format!=='kaiko-annotation-v1'||!Array.isArray(data.frames)||data.frames.length!==frames.length||!Number.isInteger(data.position)||!frames[data.position])throw Error();
+ return data.frames.map((s,i)=>{
+  const f=frames[i], seen=new Set(),check=v=>Object.hasOwn(vis,v);
+  if(s.key!==f.key||typeof s.done!=='boolean'||!['auto','1','2','3','4','5','unknown'].includes(s.age)||!Array.isArray(s.edits)||!Array.isArray(s.added)||s.added.length>5000-f.base.length)throw Error();
+  let edits=s.edits.map(e=>{
+   if(!Number.isInteger(e.i)||!f.base[e.i]||seen.has(e.i))throw Error();seen.add(e.i);
+   if(e.del===true)return {i:e.i,del:true};
+   if(!check(e.v)||e.p&&!polygon(e.p))throw Error();
+   return e.p?{i:e.i,v:e.v,p:e.p}:{i:e.i,v:e.v}
+  });
+  let added=s.added.map(o=>{
+   if(typeof o.id!=='string'||!/^a[0-9]{2,20}$/.test(o.id)||seen.has(o.id)||!check(o.v)||!polygon(o.p))throw Error();
+   seen.add(o.id);return {id:o.id,p:o.p,v:o.v}
+  });
+  return {key:f.key,age:s.age,done:s.done,edits,added}
+ })
+}
+$('load').onclick=()=>$('read').click();
+$('read').onchange=async()=>{
+ const file=$('read').files[0];$('read').value='';if(!file)return;
+ try{
+  if(file.size>16*1024*1024)throw Error();
+  const data=JSON.parse(await file.text()),parsed=parseProgress(data);
+  if(dirty&&!window.confirm('今の未保存の変更を破棄して、選んだファイルを読み込みますか？'))return;
+  all=parsed;dirty=false;hist.forEach(h=>h.length=0);$('saveState').textContent='保存した作業を読み込みました';openPhoto(data.position)
+ }catch{msg('この写真セットで保存した修正JSONを選んでください。現在の内容は変更していません。',true)}
+};
+window.addEventListener('keydown',e=>{
+ if(!ready||$('confirm').open||e.target.tagName==='SELECT'||e.altKey||e.metaKey)return;
+ if(e.ctrlKey){if(e.key==='z'){e.preventDefault();undo()}return}
+ if(sketch){if(e.key==='Enter'){e.preventDefault();finish()}if(e.key==='Escape')$('cancel').click();return}
+ const id=({n:'cycle','1':'full','2':'partial','3':'unknown',Delete:'remove'})[e.key];if(id&&!e.repeat)$(id).click()
+});
+window.addEventListener('beforeunload',e=>{if(dirty||sketch?.length){e.preventDefault();e.returnValue=''}});window.addEventListener('resize',draw);openPhoto(0)
+</script></body></html>

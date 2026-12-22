@@ -67,6 +67,22 @@ def apply_edits(draft, frame, image):
     return validate_review(record, image)
 
 
+def read_draft(source, key):
+    require(re.fullmatch(r"[0-9a-f]{64}", key))
+    draft = json.loads(source.read(f'data/improvement/reviews/{key}.json'))
+    with ZipFile(BytesIO(source.read(draft['source_zip']))) as sample:
+        check_archive(sample, 64 * 1024**2)
+        images = [n for n in sample.namelist() if n.lower().endswith('.png')]
+        require(len(images) == 1)
+        raw = sample.read(images[0])
+    require(hashlib.sha256(raw).hexdigest() == key)
+    with Image.open(BytesIO(raw)) as probe:
+        require(probe.format == 'PNG' and probe.width * probe.height <= 40_000_000)
+    image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    require(image is not None)
+    return draft, raw, image
+
+
 def convert(pack, progress):
     """Return an in-memory ZIP. Do not extract archive paths or write partial conversions."""
     require(len(progress) <= 16 * 1024**2)
@@ -87,17 +103,7 @@ def convert(pack, progress):
             if not frame['done']:
                 continue
             key = frame['key']
-            draft = json.loads(source.read(f'data/improvement/reviews/{key}.json'))
-            with ZipFile(BytesIO(source.read(draft['source_zip']))) as sample:
-                check_archive(sample, 64 * 1024**2)
-                images = [n for n in sample.namelist() if n.lower().endswith('.png')]
-                require(len(images) == 1)
-                raw = sample.read(images[0])
-            require(hashlib.sha256(raw).hexdigest() == key)
-            with Image.open(BytesIO(raw)) as probe:
-                require(probe.format == 'PNG' and probe.width * probe.height <= 40_000_000)
-            image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
-            require(image is not None)
+            draft, raw, image = read_draft(source, key)
             record = apply_edits(draft, frame, image)
             encoded = json.dumps(record, ensure_ascii=False, allow_nan=False).encode()
             total += len(raw) + len(encoded)
