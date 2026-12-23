@@ -798,6 +798,48 @@ class InstanceTests(unittest.TestCase):
         self.assertEqual(engine.recheck_tile_review(view, review, heatmap * 0, []), (None, None, 0))
         self.assertEqual(engine.recheck_tile_review(view, review, heatmap, [proposal]), (None, None, 1))
 
+    def test_wider_tile_needs_both_orientations_and_preserves_coordinates(self):
+        from instance_geometry import contour_candidate
+
+        view = np.full((640, 490, 3), (75, 115, 145), np.uint8)
+        mask = np.zeros(view.shape[:2], np.uint8)
+        cv2.ellipse(mask, (125, 157), (29, 98), 21, 0, 360, 1, -1)
+        view[mask > 0] = (195, 185, 179)
+        review = contour_candidate(mask, reason='tile_edge_review')
+        heatmap = mask.astype(np.float32)
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+
+        def run(missing):
+            calls = []
+
+            def predict(image, size, confidence):
+                calls.append(image.shape[:2])
+                self.assertEqual(size, 384)
+                self.assertEqual(confidence, .60 if len(calls) <= 2 else .70)
+                if len(calls) in missing:
+                    return []
+                body = (image[:, :, 0] > 160).astype(np.uint8)
+                x, y, w, h = cv2.boundingRect(body)
+                return [dict(mask=body[y:y+h, x:x+w], box=(x, y, x+w, y+h), score=.86)]
+
+            engine.predict = predict
+            result = engine.recheck_tile_review(view, review, heatmap, [])
+            self.assertEqual(result[2], len(calls))
+            return result, calls
+
+        (candidate, placed, calls), shapes = run({2})
+        self.assertEqual(calls, 4)
+        self.assertGreater(shapes[2][0], shapes[0][0])
+        self.assertEqual(shapes[2], shapes[3][::-1])
+        self.assertTrue(candidate.counted)
+        self.assertIsNone(candidate.length_px)
+        self.assertEqual(candidate.count_reason, 'tile_edge_recheck')
+        self.assertEqual(placed['offset'], cv2.boundingRect(mask)[:2])
+        np.testing.assert_array_equal(candidate.contour, review.contour)
+        for missing, expected in [({1}, 1), ({2, 3}, 3), ({2, 4}, 4)]:
+            with self.subTest(missing=missing):
+                self.assertEqual(run(missing)[0], (None, None, expected))
+
     def test_worker_routes_instance_model_and_returns_provenance(self):
         class Engine:
             metadata={'model_version':'test-instance','inference_threshold':.35,

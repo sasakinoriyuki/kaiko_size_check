@@ -494,45 +494,72 @@ class LocalInstanceSegmenter:
         margin_x, margin_y = round(.85 * w), round(.22 * h)
         left, top = max(0, x - margin_x), max(0, y - margin_y)
         right, bottom = min(width, x + w + margin_x), min(height, y + h + margin_y)
-        crop = view[top:bottom, left:right]
-        yellow = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)[:, :, 2].astype(np.float32)
-        strength = np.clip((140 - yellow) / 12, 0, 1)[:, :, None]
-        source = crop.astype(np.float32)
-        dimmed = np.rint(source * (.33 + .67 * strength)).astype(np.uint8)
-        muted = np.rint(100 + (source - 100) * strength).astype(np.uint8)
-        rotated = np.ascontiguousarray(np.rot90(muted, 3))
         seed_area = np.count_nonzero(mask)
-        best = []
-        for calls, image in enumerate((dimmed, rotated), 1):
+
+        def render(start, stop, muted=False):
+            crop = view[start:stop, left:right]
+            yellow = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)[:, :, 2].astype(np.float32)
+            strength = np.clip((140 - yellow) / 12, 0, 1)[:, :, None]
+            source = crop.astype(np.float32)
+            pixels = (100 + (source - 100) * strength if muted
+                      else source * (.33 + .67 * strength))
+            return np.rint(pixels).astype(np.uint8)
+
+        def confirm(image, start, stop, turn, *, wide=False):
+            if turn:
+                image = np.ascontiguousarray(np.rot90(image, 3))
             matches = []
-            for proposal in self.predict(image, 384, .60):
+            for proposal in self.predict(image, 384, .70 if wide else .60):
                 x0, y0, x1, y1 = proposal['box']
                 ih, iw = image.shape[:2]
                 if x0 < 2 or y0 < 2 or x1 > iw - 2 or y1 > ih - 2:
                     continue
-                if calls == 2:
+                if turn:
                     body = np.rot90(proposal['mask'])
-                    offset = (left + y0, bottom - x1)
+                    offset = (left + y0, stop - x1)
                 else:
                     body = proposal['mask']
-                    offset = (left + x0, top + y0)
+                    offset = (left + x0, start + y0)
                 area = np.count_nonzero(body)
                 placed = {'mask': body, 'offset': offset, 'score': proposal['score']}
                 common = intersection(placed, seed)
                 agreement = common / (seed_area + area - common)
-                if agreement < .70:
+                if agreement < (.80 if wide else .70):
                     continue
                 if any(intersection(placed, p) > .25 * min(area, np.count_nonzero(p['mask']))
                        for p in existing):
                     continue
                 matches.append((agreement, placed))
-            if not matches:
+            if matches:
+                return max(matches, key=lambda item: (item[0], item[1]['score']))[1]
+
+        def agrees(a, b):
+            common = intersection(a, b)
+            union = np.count_nonzero(a['mask']) + np.count_nonzero(b['mask']) - common
+            return common >= .80 * union
+
+        first = confirm(render(top, bottom), top, bottom, False)
+        if first is None:
+            return None, None, 1
+        second = confirm(render(top, bottom, muted=True), top, bottom, True)
+        calls = 2
+        if second is None:
+            # A tight crop can lose context after rotation. Retry only if the
+            # larger window adds context and both orientations support the seed.
+            margin = round(.85 * h)
+            start, stop = max(0, y - margin), min(height, y + h + margin)
+            if stop - start < 1.25 * (bottom - top) or first['score'] < .70:
                 return None, None, calls
-            best.append(max(matches, key=lambda item: (item[0], item[1]['score']))[1])
-        first, second = best
-        common = intersection(first, second)
-        union = np.count_nonzero(first['mask']) + np.count_nonzero(second['mask']) - common
-        if common < .80 * union:
+            wide = render(start, stop)
+            straight = confirm(wide, start, stop, False, wide=True)
+            if straight is None or not agrees(first, straight):
+                return None, None, 3
+            second = confirm(wide, start, stop, True, wide=True)
+            if second is None or not agrees(first, second):
+                return None, None, 4
+            first = straight
+            calls = 4
+        if not agrees(first, second):
             return None, None, calls
         candidate = contour_candidate(first['mask'], first['offset'], reason='rechecked_body')
         candidate.confidence = min(first['score'], second['score'])
