@@ -181,7 +181,7 @@ def hold_flat_edge_regions(view, candidates):
             continue
         # Protect slender bodies, regular contours and small edge fragments.
         minor, major = sorted(cv2.minAreaRect(pts)[1])
-        if (minor < .1 * short or major > 2.5 * minor
+        if (minor < .1 * short or major > 3.5 * minor
                 or cv2.contourArea(pts) >= .75 * cv2.contourArea(cv2.convexHull(pts))):
             continue
         left, top = max(0, x-radius-1), max(0, y-radius-1)
@@ -195,8 +195,11 @@ def hold_flat_edge_regions(view, candidates):
         # a distinct boundary. Only hold regions lacking both signals.
         contrast = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, kernel)
         boundary = cv2.morphologyEx(mask, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+        # Resizing can spread a background mask along the frame edge.
+        # Require even weaker boundary evidence for an elongated mask.
+        boundary_limit = 8 if major > 2.5 * minor else 12
         if (np.median(contrast[mask > 0]) >= 5 or not boundary.any()
-                or np.median(contrast[boundary > 0]) >= 12):
+                or np.median(contrast[boundary > 0]) > boundary_limit):
             continue
         c.counted = False
         c.visible_length_px = c.visible_path = c.visible_width_px = None

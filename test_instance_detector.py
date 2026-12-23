@@ -542,6 +542,13 @@ class InstanceTests(unittest.TestCase):
         np.testing.assert_array_equal(pts, rejected.contour)
         self.assertEqual(hold_flat_edge_regions(view, [rejected]), 0)
 
+        elongated = fragment()
+        elongated.contour[:, 1] = elongated.contour[:, 1] * 3 // 5
+        pale = view.copy()
+        cv2.fillPoly(pale, [elongated.contour], (194, 194, 194))
+        self.assertEqual(hold_flat_edge_regions(pale, [elongated]), 0)
+        self.assertEqual(hold_flat_edge_regions(view, [elongated]), 1)
+
         interior, measured, slender = fragment(), fragment(), fragment()
         interior.contour += [50, 0]
         measured.length_px = 90.
