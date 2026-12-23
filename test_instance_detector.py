@@ -8,10 +8,59 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 from ai_measurement import AIJob,AIWorker
-from instance_detector import ensure_instance_model,automatic_camera_roi,neutral_boost,LocalInstanceSegmenter,tile_positions,thin_recheck_seeds,review_clipped_tiles
+from instance_detector import hold_crowded_lengths,ensure_instance_model,automatic_camera_roi,neutral_boost,LocalInstanceSegmenter,tile_positions,thin_recheck_seeds,review_clipped_tiles
 from instance_geometry import measure_proposals
 from measurement import Settings
 from test_app import headless_app,FakeValue,read_rows
+
+class CrowdedLengthTests(unittest.TestCase):
+    @staticmethod
+    def group():
+        from measurement import Candidate
+
+        def body(x, y, w, h):
+            contour = np.int32([[[x, y]], [[x+w, y]], [[x+w, y+h]], [[x, y+h]]])
+            c = Candidate(contour, None, None, 'branch')
+            c.counted = True
+            c.count_reason = 'detector_consensus'
+            return c
+
+        target = body(20, 80, 120, 20)
+        target.path = np.float32([[20, 90], [140, 90]])
+        target.length_px, target.width_px, target.reason = 120., 20., 'ok'
+        return target, body(65, 98, 35, 50), body(144, 60, 20, 60)
+
+    def test_crowded_tip_holds_dimensions_and_keeps_detection(self):
+        group = self.group()
+        target = group[0]
+        outline = target.contour.copy()
+        self.assertEqual(hold_crowded_lengths(group), 1)
+        self.assertTrue(target.counted)
+        self.assertEqual(target.count_reason, 'detector_consensus')
+        self.assertEqual(target.reason, 'overlap_at_end')
+        np.testing.assert_array_equal(target.contour, outline)
+        self.assertIsNone(target.path)
+        self.assertIsNone(target.length_px)
+        self.assertIsNone(target.width_px)
+        self.assertEqual(hold_crowded_lengths(group), 0)
+
+    def test_crowded_tip_needs_two_distinct_counted_neighbours(self):
+        target, side, tip = self.group()
+        tip.counted = False
+        self.assertEqual(hold_crowded_lengths([target, side, tip]), 0)
+        tip.counted = True
+        side.contour += [0, 40]
+        tip.contour -= [7, 0]  # This one neighbour both overlaps and touches a tip.
+        self.assertEqual(hold_crowded_lengths([target, side, tip]), 0)
+        self.assertEqual(target.length_px, 120.)
+
+    def test_crowded_tip_uses_body_width(self):
+        target, side, tip = self.group()
+        target.width_px = 10.
+        self.assertEqual(hold_crowded_lengths([target, side, tip]), 0)
+        self.assertEqual(target.width_px, 10.)
+        self.assertEqual(target.length_px, 120.)
+
 
 class InstanceTests(unittest.TestCase):
     def test_asset_checks_hash_before_loading_and_reuses_verified_cache(self):

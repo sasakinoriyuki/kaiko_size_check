@@ -101,6 +101,43 @@ def contour_region(c):
     cv2.fillPoly(mask, [pts - np.int32([x, y])], 1)
     return dict(mask=mask, offset=(x, y))
 
+def hold_crowded_lengths(candidates):
+    """Keep the count when a body overlaps one neighbour and ends beside another."""
+    counted = [c for c in candidates if c.counted]
+    if len(counted) < 3:
+        return 0
+    regions = {}
+    held = 0
+    for i, body in enumerate(counted):
+        if body.length_px is None or body.path is None or not body.width_px:
+            continue
+        if i not in regions:
+            regions[i] = contour_region(body)
+        region = regions[i]
+        area = cv2.countNonZero(region['mask'])
+        if not area:
+            continue
+        # A contact along one side alone can be a pair of fully visible bodies.
+        # Require a different neighbour close to a tip, at the animal's scale.
+        tips = [tuple(map(float, p)) for p in body.path[[0, -1]]]
+        contacts, near = set(), set()
+        for j, other in enumerate(counted):
+            if i == j:
+                continue
+            if j not in regions:
+                regions[j] = contour_region(other)
+            if intersection(region, regions[j]) >= .01 * area:
+                contacts.add(j)
+            if any(cv2.pointPolygonTest(other.contour.astype(np.float32), tip, True)
+                   >= -.25 * body.width_px for tip in tips):
+                near.add(j)
+        if contacts and near and len(contacts | near) >= 2:
+            body.path = body.length_px = body.width_px = None
+            body.reason = 'overlap_at_end'
+            held += 1
+    return held
+
+
 def strong_edge_seed(view, proposal, values):
     """Screen texture-vetoed whole-frame masks before a rotated second pass."""
     if proposal.get('source') != 'whole' or proposal['score'] < .9 or np.mean(values >= .5) < .35:
@@ -1072,6 +1109,7 @@ class LocalInstanceSegmenter:
         # Empty/dark inputs must not inherit the preceding frame's headcount,
         # measurements or recheck evidence in GUI ZIPs and archive CSVs.
         self.last_info={'effective_roi':list(effective),'small_body_search':False,'tile_side_px':None,
+                        'crowded_length_holds':0,
                         'measurement_status':'automatic_estimate','detected_count':0,
                         'measurable_count':0,'confidence_threshold':.35,'inference_views':0,
                         'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85,
@@ -1207,6 +1245,7 @@ class LocalInstanceSegmenter:
         views += dense_views + supplement_views
         views += checked + dark_views + contrast_views + swap_views + extra_rotations + group_views
         flat_holds = hold_flat_edge_regions(view, candidates)
+        crowded_holds = hold_crowded_lengths(candidates)
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
             if c.path is not None:c.path=c.path+np.asarray(offset)
@@ -1229,6 +1268,7 @@ class LocalInstanceSegmenter:
                         'local_contrast_views':contrast_views,'local_contrast_matches':len(contrast),
                         'dense_group_matches':dense, 'dense_group_views':dense_views,
                         'dark_group_matches':len(supplement),'dark_group_views':supplement_views,
+                        'crowded_length_holds':crowded_holds,
                         'possible_flat_backgrounds':flat_holds,'possible_feed_fragments':feed_holds,'possible_coin_rims':rim_holds,'dark_recheck_views':dark_views,'dark_recheck_matches':len(dark),
                         'tile_edge_review_regions':len(edge_reviews)-confirmed,
                         'tile_edge_recheck_views':checked,'tile_edge_recheck_matches':confirmed,
