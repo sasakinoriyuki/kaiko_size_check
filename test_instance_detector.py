@@ -522,6 +522,38 @@ class InstanceTests(unittest.TestCase):
         self.assertEqual(small.count_reason, 'possible_feed_fragment')
         self.assertTrue(all(c.counted for c in large))
 
+    def test_flat_border_keeps_the_review_outline_without_measuring_background(self):
+        from instance_detector import hold_flat_edge_regions
+        from measurement import Candidate
+        view = np.full((320, 480, 3), 185, np.uint8)
+        pts = np.int32([[0, 50], [140, 50], [140, 70], [30, 70],
+                        [30, 130], [0, 130]])
+        def fragment():
+            return Candidate(pts.copy(), None, None, 'fragmented', counted=True,
+                             visible_path=pts.copy(), visible_length_px=97., visible_width_px=17.)
+
+        rejected = fragment()
+        self.assertEqual(hold_flat_edge_regions(view, [rejected]), 1)
+        self.assertFalse(rejected.counted)
+        self.assertEqual(rejected.reason, 'possible_flat_background')
+        self.assertIsNone(rejected.visible_length_px)
+        self.assertIsNone(rejected.visible_path)
+        self.assertIsNone(rejected.visible_width_px)
+        np.testing.assert_array_equal(pts, rejected.contour)
+        self.assertEqual(hold_flat_edge_regions(view, [rejected]), 0)
+
+        interior, measured, slender = fragment(), fragment(), fragment()
+        interior.contour += [50, 0]
+        measured.length_px = 90.
+        slender.contour[:, 1] //= 4
+        self.assertEqual(hold_flat_edge_regions(view, [interior, measured, slender]), 0)
+        textured = view.copy()
+        textured[::2] = 165
+        self.assertEqual(hold_flat_edge_regions(textured, [fragment()]), 0)
+        outlined = view.copy()
+        cv2.fillPoly(outlined, [pts], (220, 220, 220))
+        self.assertEqual(hold_flat_edge_regions(outlined, [fragment()]), 0)
+
     def test_clipped_silver_rim_only_holds_fragment_tracing_arc(self):
         from instance_detector import hold_rim_fragments
         from measurement import Candidate

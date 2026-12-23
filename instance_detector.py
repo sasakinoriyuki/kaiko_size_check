@@ -164,6 +164,48 @@ def hold_feed_fragments(view, candidates):
     return held
 
 
+def hold_flat_edge_regions(view, candidates):
+    """Retain broad broken masks over a smooth pale border for manual review."""
+    height, width = view.shape[:2]
+    short = min(width, height)
+    radius = max(2, min(12, round(short / 200)))
+    kernel = np.ones((2*radius+1, 2*radius+1), np.uint8)
+    held = 0
+    for c in candidates:
+        if (not c.counted or c.reason != 'fragmented' or c.length_px is not None
+                or c.width_px is not None):
+            continue
+        pts = c.contour.astype(np.int32)
+        x, y, w, h = cv2.boundingRect(pts)
+        if min(x, y, width-x-w, height-y-h) > .01 * short:
+            continue
+        # Protect slender bodies, regular contours and small edge fragments.
+        minor, major = sorted(cv2.minAreaRect(pts)[1])
+        if (minor < .1 * short or major > 2.5 * minor
+                or cv2.contourArea(pts) >= .75 * cv2.contourArea(cv2.convexHull(pts))):
+            continue
+        left, top = max(0, x-radius-1), max(0, y-radius-1)
+        patch = view[top:y+h+radius+1, left:x+w+radius+1]
+        mask = np.zeros(patch.shape[:2], np.uint8)
+        cv2.fillPoly(mask, [pts - np.int32([left, top])], 1)
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        if np.median(gray[mask > 0]) < 140:
+            continue
+        # A real pale body may have little internal texture but still has
+        # a distinct boundary. Only hold regions lacking both signals.
+        contrast = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, kernel)
+        boundary = cv2.morphologyEx(mask, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+        if (np.median(contrast[mask > 0]) >= 5 or not boundary.any()
+                or np.median(contrast[boundary > 0]) >= 12):
+            continue
+        c.counted = False
+        c.visible_length_px = c.visible_path = c.visible_width_px = None
+        c.visible_note = ''
+        c.reason = c.count_reason = 'possible_flat_background'
+        held += 1
+    return held
+
+
 def hold_rim_fragments(view, candidates):
     """Keep broken detections tracing a silver disc's rim available for review."""
     fragments = [c for c in candidates if c.counted and c.reason == 'fragmented']
@@ -289,7 +331,7 @@ class LocalInstanceSegmenter:
         self.device='cuda' if torch.cuda.is_available() else 'cpu'
         self.model=load_detector(ensure_instance_model(model_path),self.device)
         self.model_sha256=MODEL_SHA256
-        self.metadata={'model_version':'DSRI instances + contrast and group review v9',
+        self.metadata={'model_version':'DSRI instances + group and border review v10',
                        'inference_threshold':.35,'pretrained':True,'model_source':'YOLOv8-DSRI / AGPL-3.0',
                        'measurement_status':'automatic_estimate','stages':'1-5; hatchling validation pending'}
         self.metadata['body_width_method']=WIDTH_METHOD
@@ -1043,7 +1085,7 @@ class LocalInstanceSegmenter:
                         'local_contrast_views':0,'local_contrast_matches':0,
                         'dense_group_matches':0, 'dense_group_views':0,
                         'dark_group_matches':0,'dark_group_views':0,
-                        'possible_feed_fragments':0,'possible_coin_rims':0,'dark_recheck_views':0,'dark_recheck_matches':0,
+                        'possible_flat_backgrounds':0,'possible_feed_fragments':0,'possible_coin_rims':0,'dark_recheck_views':0,'dark_recheck_matches':0,
                         'tile_edge_review_regions':0,'tile_edge_recheck_views':0,'tile_edge_recheck_matches':0,
                         **assign_instance_ids([])}
         view,offset=content_view(frame,effective)
@@ -1161,6 +1203,7 @@ class LocalInstanceSegmenter:
         dense, dense_views = (0, 0) if small else self.recheck_dense_groups(view, candidates)
         views += dense_views + supplement_views
         views += checked + dark_views + contrast_views + swap_views + extra_rotations + group_views
+        flat_holds = hold_flat_edge_regions(view, candidates)
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
             if c.path is not None:c.path=c.path+np.asarray(offset)
@@ -1183,7 +1226,7 @@ class LocalInstanceSegmenter:
                         'local_contrast_views':contrast_views,'local_contrast_matches':len(contrast),
                         'dense_group_matches':dense, 'dense_group_views':dense_views,
                         'dark_group_matches':len(supplement),'dark_group_views':supplement_views,
-                        'possible_feed_fragments':feed_holds,'possible_coin_rims':rim_holds,'dark_recheck_views':dark_views,'dark_recheck_matches':len(dark),
+                        'possible_flat_backgrounds':flat_holds,'possible_feed_fragments':feed_holds,'possible_coin_rims':rim_holds,'dark_recheck_views':dark_views,'dark_recheck_matches':len(dark),
                         'tile_edge_review_regions':len(edge_reviews)-confirmed,
                         'tile_edge_recheck_views':checked,'tile_edge_recheck_matches':confirmed,
                         **recheck,

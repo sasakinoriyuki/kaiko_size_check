@@ -48,6 +48,20 @@ class SuggestionTests(unittest.TestCase):
         self.assertEqual(self.suggest([proposal(70, 40, 100, 20, .6)],
                                       [proposal(220, 70, 20, 100, .6)]), [])
 
+    def test_edge_hint_requires_two_distinct_confirming_views(self):
+        existing = [dict(polygon=[[x, 200], [x+20, 200], [x, 220]]) for x in (80, 200)]
+        seed = proposal(0, 40, 100, 20)
+        rotated = proposal(220, 0, 20, 100)
+        self.frame[50:70, 30:130] = 145
+        for groups, count in (([[rotated, rotated], []], 0), ([[rotated], [rotated]], 1)):
+            model = Mock()
+            model.predict.side_effect = [[seed], *groups, [seed], [seed]]
+            hints = suggest_outlines(model, self.frame, existing, 3)
+            self.assertEqual(len(hints), count)
+            if hints:
+                self.assertEqual(cv2.boundingRect(np.int32(hints[0])), (30, 50, 100, 20))
+        self.assertEqual(len(existing), 2)
+
     def test_empty_or_unsupported_frames_skip_inference(self):
         model = Mock()
         for instar in (None, 4, 5):
