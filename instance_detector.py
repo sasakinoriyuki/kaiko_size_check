@@ -159,8 +159,15 @@ def strong_edge_seed(view, proposal, values):
     return np.median(hsv[:, 1]) < 45 and np.median(hsv[:, 2]) >= 125
 
 
-def hold_feed_fragments(view, candidates):
-    """Move tiny, compact brown fragments to review without erasing their contours."""
+def _hold_feed(candidate):
+    candidate.counted = False
+    candidate.visible_length_px = candidate.visible_path = candidate.visible_width_px = None
+    candidate.visible_note = ''
+    candidate.reason = candidate.count_reason = 'possible_feed_fragment'
+
+
+def hold_feed_fragments(view, candidates, *, scaled_capture=False):
+    """Move likely feed fragments to review without erasing their contours."""
     counted = [c for c in candidates if c.counted]
     if len(counted) < 3:
         return 0
@@ -170,11 +177,33 @@ def hold_feed_fragments(view, candidates):
     # Only small outliers can qualify. Compare each to the median of
     # its peers so that a crumb cannot depress its own reference size.
     other_size = np.median(sizes[1:])
+    # Compare touching fragments against the colour of their neighbours.
+    # The same brown feed can otherwise be split into a second apparent
+    # animal beside a partially visible pale body after resizing.
+    regions = []
+    if scaled_capture:
+        yellow = cv2.cvtColor(view, cv2.COLOR_BGR2LAB)[:, :, 2]
+        for c in counted:
+            region = contour_region(c)
+            x, y = region['offset']
+            h, w = region['mask'].shape
+            neutral = np.mean(yellow[y:y+h, x:x+w][region['mask'] > 0] <= 128)
+            regions.append((region, neutral))
     held = 0
-    for c, (x, y, w, h) in zip(counted, boxes):
+    for i, (c, (x, y, w, h)) in enumerate(zip(counted, boxes)):
         partial = c.visible_length_px is not None
         if (c.reason != 'fragmented' or c.length_px is not None
-                or c.width_px is not None or max(w, h) * 4 > (other_size if partial else typical)):
+                or c.width_px is not None):
+            continue
+        if scaled_capture and c.confidence is not None and c.confidence < .8:
+            region, neutral = regions[i]
+            if neutral < .2 and any(other >= .65 and intersection(region, neighbour)
+                                    for neighbour, other in regions):
+                _hold_feed(c)
+                held += 1
+                continue
+        factor = 3 if scaled_capture and partial else 4
+        if max(w, h) * factor > (other_size if partial else typical):
             continue
         points = c.contour.astype(np.int32)
         if partial:
@@ -193,10 +222,7 @@ def hold_feed_fragments(view, candidates):
         brown = (hue >= 5) & (hue <= 30) & (sat >= 45) & (value < 160)
         if np.mean(brown) < (.8 if partial else .65):
             continue
-        c.counted = False
-        c.visible_length_px = c.visible_path = c.visible_width_px = None
-        c.visible_note = ''
-        c.reason = c.count_reason = 'possible_feed_fragment'
+        _hold_feed(c)
         held += 1
     return held
 
@@ -281,9 +307,9 @@ def hold_rim_fragments(view, candidates):
     return held
 
 
-def review_clipped_tiles(view, clipped, existing, tile_size):
-    """Recover review outlines when multiple cut masks agree with a pale body."""
-    if len(clipped) < 2:
+def review_clipped_tiles(view, clipped, existing, tile_size, *, scaled_capture=False):
+    """Suggest outlines for rechecking. A cut mask alone cannot count a body."""
+    if not clipped or (len(clipped) < 2 and not scaled_capture):
         return []
     light, _, yellow = cv2.split(cv2.cvtColor(view, cv2.COLOR_BGR2LAB))
     saturation = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)[:, :, 1]
@@ -325,7 +351,12 @@ def review_clipped_tiles(view, clipped, existing, tile_size):
             coverage[top-y:bottom-y, left-x:right-x] |= p['mask'][top-py:bottom-py, left-px:right-px] > 0
             origins.add(p['tile_origin'])
             score = max(score, p['score'])
-        if len(origins) < 2 or np.count_nonzero(coverage & mask) < .60 * area:
+        covered = np.count_nonzero(coverage & mask)
+        # Resampling may erase one of two cuts. For an elongated component
+        # spanning a tile, let one cut request the two-view confirmation.
+        single = (scaled_capture and len(origins) == 1 and score >= .5
+                  and max(w, h) >= tile_size and covered >= .15 * area)
+        if not single and (len(origins) < 2 or covered < .60 * area):
             continue
         candidate = contour_candidate(mask, (x, y), reason='tile_edge_review')
         candidate.confidence = min(.59, score)
@@ -348,6 +379,33 @@ def thin_recheck_seeds(proposals,limit=2):
         result.append(p)
         if len(result)>=limit:break
     return result
+
+
+def use_capture_scale(view, proposals):
+    """Limit automatic tile resizing to pale groups on brown feed in OBS captures."""
+    if len(proposals) < 2:
+        return False
+    short = min(view.shape[:2])
+    hsv = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)
+    hue, sat, val = cv2.split(hsv)
+    feed = (hue >= 5) & (hue < 25) & (sat >= 50) & (val < 175)
+    grid = (hue >= 20) & (hue <= 36) & (sat >= 50) & (val >= 140)
+    if np.mean(feed) < .2 or np.mean(grid) >= .2:
+        return False
+    pale = 0
+    for proposal in proposals:
+        mask = proposal['mask']
+        h, w = mask.shape
+        if (proposal['score'] < .7 or not .18 * short <= max(w, h) <= .5 * short
+                or not mask.any()):
+            continue
+        x, y = proposal['offset']
+        saturation, brightness = np.median(hsv[y:y+h, x:x+w][mask > 0, 1:], axis=0)
+        if saturation < 55 and brightness >= 100:
+            pale += 1
+            if pale >= 2:
+                return True
+    return False
 
 
 def automatic_camera_roi(frame):
@@ -875,7 +933,9 @@ class LocalInstanceSegmenter:
         x, y = seed['offset']
         mask = seed['mask']
         h, w = mask.shape
-        if min(x, y, width-x-w, height-y-h) < 4:
+        margin = min(x, y, width-x-w, height-y-h)
+        # Near a tray wall require stronger support and keep the body count-only.
+        if margin < 0 or (margin < 4 and (gray is not None or seed['score'] < .9)):
             return False
         minor, major = sorted(cv2.minAreaRect(cv2.findNonZero(mask))[1])
         if minor < .01 * short:
@@ -1297,6 +1357,7 @@ class LocalInstanceSegmenter:
                         'crowded_length_holds':0,
                         'measurement_status':'automatic_estimate','detected_count':0,
                         'measurable_count':0,'confidence_threshold':.35,'inference_views':0,
+                        'automatic_capture_scale':False,
                         'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85,
                                             'local_contrast_each_view':.8, 'dark_group_each_view':.6, 'dark_group_peak':.75,
                                             'dense_group_each_view':.6, 'dense_group_peak':.8},
@@ -1322,14 +1383,21 @@ class LocalInstanceSegmenter:
         detailed=getattr(settings,'ai_search','standard')=='fine'
         views=1
         side=None
+        scaled_capture=False
         clipped=[]
         edge_seeds=[]
         vetoed=[]
         if small or detailed or max(view.shape[:2])>1152:
             side=(384 if detailed else 512) if small else (896 if detailed else 1152)
-            if adaptive_tiles and small and not detailed:
+            scaled_capture = (small and not detailed and roi is None
+                              and effective[2] < frame.shape[1]
+                              and 1120 <= frame.shape[1] < 2560
+                              and use_capture_scale(view, proposals))
+            if (adaptive_tiles or scaled_capture) and small and not detailed:
                 # Match the original capture scale, independent of sidebar cropping.
-                side = min(512, max(320, round(frame.shape[1] / 5)))
+                side = min(512, round(frame.shape[1] / 5))
+                if not scaled_capture:
+                    side = max(320, side)
             search=neutral_boost(view) if small else view
             for y in tile_positions(view.shape[0],side):
                 for x in tile_positions(view.shape[1],side):
@@ -1385,7 +1453,8 @@ class LocalInstanceSegmenter:
         rim_holds = hold_rim_fragments(view, candidates)
         estimate_visible_segments(filtered,candidates)
         populate_body_widths(candidates,view.shape)
-        edge_reviews = review_clipped_tiles(view, clipped, filtered, side) if clipped else []
+        edge_reviews = review_clipped_tiles(view, clipped, filtered, side,
+                                            scaled_capture=scaled_capture) if clipped else []
         checked, confirmed = 0, 0
         protected = list(filtered)
         for index, review in enumerate(sorted(edge_reviews, key=lambda item: item.confidence, reverse=True)):
@@ -1410,7 +1479,7 @@ class LocalInstanceSegmenter:
         if small and not any(c.counted for c in candidates):
             contrast, contrast_views = self.recheck_local_contrast(view, probability, protected)
             candidates.extend(contrast)
-        feed_holds = hold_feed_fragments(view, candidates)
+        feed_holds = hold_feed_fragments(view, candidates, scaled_capture=scaled_capture)
         large_matches, large_views = (0, 0) if small else self.recheck_large_bodies(view, candidates)
         views += large_views
         rotations = {}
@@ -1442,6 +1511,7 @@ class LocalInstanceSegmenter:
                         'measurement_status':'automatic_estimate','detected_count':len(candidates),
                         'measurable_count':sum(c.length_px is not None for c in candidates),
                         'confidence_threshold':.35,'inference_views':views,
+                        'automatic_capture_scale':bool(scaled_capture and not adaptive_tiles),
                         'count_thresholds':{'whole':.6,'small_with_texture_guard':.6,'detail_only':.85,
                                             'local_contrast_each_view':.8, 'dark_group_each_view':.6, 'dark_group_peak':.75,
                                             'dense_group_each_view':.6, 'dense_group_peak':.8},

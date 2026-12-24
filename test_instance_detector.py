@@ -66,6 +66,18 @@ class ContrastGroupTests(unittest.TestCase):
         self.assertEqual(self.run_check(view, group, target)[0], 0)
         self.assertEqual(len(group), 4)
 
+    def test_pale_edge_requires_strong_evidence_and_remains_count_only(self):
+        view, group, target = self.scene((55, 205, 215), (165, 165, 168))
+        x, _, width, _ = cv2.boundingRect(target)
+        view[target > 0] = (55, 205, 215)
+        target = np.roll(target, target.shape[1] - x - width, axis=1)
+        view[target > 0] = (165, 165, 168)
+        self.assertEqual(self.run_check(view, group, target, scores=(.89,)*4)[0], 0)
+        self.assertEqual(self.run_check(view, group, target, scores=(.95,)*4)[0], 1)
+        self.assertTrue(group[-1].counted)
+        self.assertIsNone(group[-1].length_px)
+        self.assertIsNone(group[-1].width_px)
+
     def test_one_missing_view_or_no_strong_detection_is_insufficient(self):
         view, group, target = self.scene((55, 205, 215), (165, 165, 168))
         for i in range(4):
@@ -433,7 +445,48 @@ class InstanceTests(unittest.TestCase):
         self.assertFalse(engine.recover_rotated_bodies(frame, [existing], probability, cache))
         self.assertEqual(len(calls), 2)
 
-    def test_scaled_tiles_are_opt_in_and_use_capture_width(self):
+    def test_capture_scale_only_for_pale_group_on_feed_in_automatic_obs_roi(self):
+        from instance_detector import use_capture_scale
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        engine.device = 'test'
+        engine.texture_model = object()
+        frame = np.zeros((900, 1800, 3), np.uint8)
+        frame[:, :1300] = (55, 85, 125)
+        proposals = []
+        for x in [120, 530]:
+            frame[200:430, x:x+35] = 175
+            proposals.append(dict(mask=np.ones((230, 35), np.uint8), offset=(x, 200),
+                                  score=.82, source='whole', box=(x, 200, x+35, 430)))
+        self.assertTrue(use_capture_scale(frame[:, :1300], proposals))
+        self.assertFalse(use_capture_scale(frame[:, :1300], proposals[:1]))
+        dark = frame.copy()
+        dark[200:430] = 65
+        self.assertFalse(use_capture_scale(dark[:, :1300], proposals))
+        grid = frame.copy()
+        grid[:350] = (45, 220, 225)
+        self.assertFalse(use_capture_scale(grid[:, :1300], proposals))
+
+        def predict(image, *args):
+            return proposals if not args else []
+
+        engine.predict = predict
+        with patch('silkworm_scratch.predict', return_value=np.ones(frame.shape[:2])):
+            for roi, mode, side in [(None, 'standard', 360),
+                                    ((0, 0, 1300, 900), 'standard', 512),
+                                    (None, 'fine', 384)]:
+                engine.analyze(frame, Settings(ai_search=mode), roi)
+                self.assertEqual(engine.last_info['tile_side_px'], side)
+                self.assertEqual(engine.last_info['automatic_capture_scale'], side == 360)
+            compact = frame[:, :1280].copy()
+            compact[:, 920:] = 0
+            for manual in (False, True):
+                engine.analyze(compact, Settings(), adaptive_tiles=manual)
+                self.assertEqual(engine.last_info['tile_side_px'], 256)
+                self.assertEqual(engine.last_info['automatic_capture_scale'], not manual)
+            engine.analyze(frame[:, :1300], Settings())
+            self.assertFalse(engine.last_info['automatic_capture_scale'])
+
+    def test_explicit_scaled_tiles_use_capture_width(self):
         engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
         engine.device = 'test'
         engine.texture_model = object()
@@ -626,6 +679,30 @@ class InstanceTests(unittest.TestCase):
         cache[1][0]['score'] = .7
         self.assertFalse(engine.recheck_vetoed_group(view, seeds, [], cache))
 
+    def test_touching_feed_on_scaled_capture_is_held_only_for_uncertain_fragments(self):
+        from instance_detector import hold_feed_fragments
+        from measurement import Candidate
+
+        def box(x, y, confidence):
+            pts = np.int32([[x, y], [x+100, y], [x+100, y+30], [x, y+30]])
+            return Candidate(pts, None, None, 'fragmented', confidence, counted=True)
+
+        view = np.full((240, 320, 3), (75, 110, 150), np.uint8)
+        view[80:111, 120:221] = (180, 170, 165)
+        pale, other = box(120, 80, .7), box(10, 160, .95)
+        fragment = box(25, 80, .7)
+        fragment.visible_length_px = 65.
+        group = [fragment, pale, other]
+        self.assertEqual(hold_feed_fragments(view, group), 0)
+        fragment.confidence = .95
+        self.assertEqual(hold_feed_fragments(view, group, scaled_capture=True), 0)
+        fragment.confidence = .7
+        self.assertEqual(hold_feed_fragments(view, group, scaled_capture=True), 1)
+        self.assertFalse(fragment.counted)
+        self.assertIsNone(fragment.visible_length_px)
+        self.assertEqual(fragment.reason, 'possible_feed_fragment')
+        self.assertTrue(pale.counted and other.counted)
+
     def test_feed_review_preserves_small_larvae_and_measurements(self):
         from instance_detector import hold_feed_fragments
         from measurement import Candidate
@@ -793,6 +870,25 @@ class InstanceTests(unittest.TestCase):
                                                   np.ones(frame.shape[:2]), detailed=True)
         self.assertEqual(extras, [])
         self.assertEqual(info['thin_recheck_views'], 0)
+
+    def test_single_cut_can_request_confirmation_but_cannot_count_or_measure(self):
+        view = np.full((550, 410, 3), (75, 110, 150), np.uint8)
+        mask = np.zeros(view.shape[:2], np.uint8)
+        cv2.ellipse(mask, (95, 260), (34, 188), 3, 0, 360, 1, -1)
+        view[mask > 0] = (180, 170, 165)
+        cut = dict(mask=mask[320:410], offset=(0, 320), tile_origin=(0, 320), score=.65)
+        self.assertFalse(review_clipped_tiles(view, [cut], [], 320))
+        self.assertFalse(review_clipped_tiles(view, [dict(cut, score=.4)], [], 320,
+                                              scaled_capture=True))
+        review, = review_clipped_tiles(view, [cut], [], 320, scaled_capture=True)
+        self.assertFalse(review.counted)
+        self.assertIsNone(review.length_px)
+        self.assertEqual(review.reason, 'tile_edge_review')
+        detector = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        detector.predict = lambda *args: []
+        result = detector.recheck_tile_review(view, review, np.ones(mask.shape), [])
+        self.assertIsNone(result[0])
+        self.assertEqual(result[2], 1)
 
     def test_clipped_tiles_add_one_review_outline_without_counting_or_measuring(self):
         frame = np.full((896, 512, 3), (85, 135, 162), np.uint8)

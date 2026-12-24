@@ -80,6 +80,41 @@ def coin_frame(radius=60, denomination='1'):
 
 
 class ApplicationTests(unittest.TestCase):
+    def test_coin_exposure_retry_requires_original_pattern_and_new_outline(self):
+        from coin_scale import CoinReference, coin_pattern
+        frame = coin_frame()
+        rim = find_coin_rim(frame, (125, 145))
+        reference = CoinReference(rim, coin_pattern(frame, rim))
+        dim = cv2.convertScaleAbs(frame, alpha=.85)
+        with patch('coin_scale.find_coin_rim', side_effect=[None, rim]) as search:
+            self.assertTrue(reference.is_visible(dim))
+        first, second = search.call_args_list
+        np.testing.assert_array_equal(second.args[0], cv2.convertScaleAbs(first.args[0], alpha=1.2))
+        self.assertEqual(first.args[1], second.args[1])
+        with patch('coin_scale.find_coin_rim', return_value=None) as search:
+            self.assertFalse(reference.is_visible(dim))
+            self.assertEqual(search.call_count, 2)
+        for invalid in [np.zeros_like(frame), coin_frame(denomination='5')]:
+            with patch('coin_scale.find_coin_rim', return_value=None) as search:
+                self.assertFalse(reference.is_visible(invalid))
+                self.assertEqual(search.call_count, 1)
+        moved = CoinRim(rim.x + 20, rim.y, rim.radius)
+        resized = CoinRim(rim.x, rim.y, rim.radius * 1.15)
+        for wrong in (moved, resized):
+            with patch('coin_scale.find_coin_rim', side_effect=[None, wrong]):
+                self.assertFalse(reference.is_visible(dim))
+
+    def test_twenty_mm_reference_converts_known_spans_at_multiple_resolutions(self):
+        from coin_scale import ONE_YEN_DIAMETER_MM
+        from measurement import calibrate
+
+        for radius in (36, 60, 85):
+            frame = coin_frame(radius)
+            rim = find_coin_rim(frame, (125, 145))
+            self.assertIsNotNone(rim)
+            pixels_per_mm = calibrate(rim.diameter_points, ONE_YEN_DIAMETER_MM)
+            self.assertAlmostEqual(5 * radius / pixels_per_mm, 50., delta=1.)
+
     def test_coin_rim_confirmation_uses_source_pixels_and_records_reference(self):
         with tempfile.TemporaryDirectory() as directory:
             app = headless_app(directory)

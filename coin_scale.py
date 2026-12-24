@@ -50,7 +50,17 @@ class CoinReference:
         margin = max(160, round(1.35 * rim.radius))
         left, top = max(0, x - margin), max(0, y - margin)
         crop = frame[top:y + margin + 1, left:x + margin + 1]
-        candidate = find_coin_rim(crop, (rim.x - left, rim.y - top))
+        center = (rim.x - left, rim.y - top)
+        if not crop.size:
+            return False
+        candidate = find_coin_rim(crop, center)
+        if candidate is None:
+            # Only retry an already confirmed, stationary coin. Modest gain
+            # restores a faint rim, but never substitutes a previous radius.
+            current = coin_pattern(frame, rim)
+            if current is None or float(current @ self.pattern) < .90:
+                return False
+            candidate = find_coin_rim(cv2.convertScaleAbs(crop, alpha=1.2), center)
         if candidate is None:
             return False
         candidate = CoinRim(candidate.x + left, candidate.y + top, candidate.radius)
