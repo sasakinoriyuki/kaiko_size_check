@@ -49,6 +49,50 @@ def close_gui(pid,expected_version):
     finally:kernel.CloseHandle(handle)
 
 
+def check_portable_beta(staged, channel, base, env, model):
+    """Exercise the distributable ZIP, independent of the signed release folder."""
+    from portable_beta import build, unpack_release
+    archive = base / ('kaiko-v14-beta1-' + channel + '.zip')
+    info = build(staged, channel, archive, model)
+    root = base / ('beta ' + channel + ' 蚕 & テスト')
+    manifest = unpack_release(archive.read_bytes(), info, root)
+    assert manifest['isolated_beta'] and manifest['storage_mode'] == 'portable'
+    assert not json.loads((root / '_internal/update_channel.json').read_bytes())['feed_url']
+    bat = root / '蚕チェック.bat'
+    assert list(root.rglob('*.bat')) == [bat]
+    raw = bat.read_bytes()
+    runtime = []
+    for attempt in range(2):
+        log = base / f'beta-start-{attempt}.log'
+        with log.open('wb') as out:
+            result = subprocess.run(
+                '"' + os.environ['COMSPEC'] + '" /d /s /c ""' + str(bat) + '""',
+                cwd=root, env=env, stdin=subprocess.DEVNULL,
+                stdout=out, stderr=subprocess.STDOUT, timeout=600)
+        if result.returncode:
+            print(log.read_text(encoding='utf-8', errors='replace')[-5000:])
+            raise AssertionError('Standalone beta startup failed')
+        state = root / '_internal/data'
+        pid = json.loads((state / 'app_state.json').read_bytes())['pid']
+        close_gui(int(pid), info['version'])
+        runtime.append(json.loads((state / 'install_state.json').read_bytes())['active_environment'])
+        assert raw == bat.read_bytes()
+        assert not (root / 'data/keep.txt').exists()
+        marker = root / 'data/beta-marker.txt'
+        if attempt == 0:
+            marker.parent.mkdir(exist_ok=True)
+            marker.write_bytes(b'local beta test')
+        else:
+            assert marker.read_bytes() == b'local beta test'
+    assert runtime[0] == runtime[1] and runtime[0].startswith('runtime/')
+    assert not (Path(env['LOCALAPPDATA']) / 'KaikoChannel').exists()
+    if channel == 'school':
+        logs = [p.read_text(encoding='utf-8-sig', errors='replace') for p in (root / 'logs').glob('setup_*.txt')]
+        assert any(r'X:\python 3.12\python.exe' in text for text in logs)
+    print('Standalone beta BAT passed twice, SHA256 ' + info['sha256'], flush=True)
+    return root, info, root / runtime[0] / 'Scripts/python.exe'
+
+
 def run(channel):
     assert os.name=='nt','Windows CI only'
     assert sys.version_info[:2]==(3,12)
@@ -142,6 +186,9 @@ def run(channel):
                 candidate=stage_candidate(SOURCE,output/profile,staged,profile,with_coin=coin_check)
                 shutil.copyfile(root/'_internal/models/silkworm_dsri.pt',
                                 staged/'_internal/models/silkworm_dsri.pt')
+                if profile_only and coin_check:
+                    staged, candidate, interpreter = check_portable_beta(
+                        staged, profile, base, env, root/'_internal/models/silkworm_dsri.pt')
                 if profile_only:
                     # Import the app from the extracted package and the fixture from source.
                     fixture_code = (
