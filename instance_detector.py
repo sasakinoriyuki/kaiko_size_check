@@ -822,6 +822,163 @@ class LocalInstanceSegmenter:
                 break
         return len(accepted), 2
 
+    @staticmethod
+    def _contrast_views(view, hsv, counted):
+        """Select a search from observed colours and sizes, without assuming an instar."""
+        height, width = view.shape[:2]
+        short = min(height, width)
+        pale = dark = 0
+        for c in counted:
+            region = contour_region(c)
+            x, y = region['offset']
+            mask = region['mask']
+            h, w = mask.shape
+            if x < 0 or y < 0 or y+h > height or x+w > width:
+                continue
+            colors = hsv[y:y+h, x:x+w][mask > 0]
+            saturation, value = np.median(colors[:, 1:], axis=0)
+            if .09 * short <= max(w, h) <= .5 * short and saturation < 80 and value >= 85:
+                pale += 1
+            if max(w, h) <= .22 * short and value < 120:
+                dark += 1
+
+        hue, sat, val = cv2.split(hsv)
+        yellow = np.mean((hue >= 20) & (hue <= 36) & (sat >= 50) & (val >= 140))
+        foliage = np.mean((hue >= 35) & (hue <= 90) & (sat >= 45)) >= .25
+        small = dark >= 2 and dark >= .6 * len(counted)
+        if small:
+            gray = cv2.cvtColor(view, cv2.COLOR_BGR2GRAY)
+            if not foliage and np.mean((gray >= 120) & (sat < 55)) < .5:
+                return [], None, False
+            blue, green, red = cv2.split(view.astype(np.float32))
+            size = min(51, round(short / (40 if foliage else 24)) | 1)
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+            sources = (2*green - blue, 3*green - blue - red) if foliage else (gray, blue)
+            images = [cv2.morphologyEx(src, cv2.MORPH_BLACKHAT, kernel) for src in sources]
+            views = [(src, 640 if foliage or i == 0 else 768, turn)
+                     for i, src in enumerate(images) for turn in (False, True)]
+        elif yellow >= .2 and 3 <= pale <= 10 and pale >= .6 * len(counted):
+            gray = None
+            # Suppress the yellow rearing grid without saturating the pale bodies.
+            blue, green, red = cv2.split(view.astype(np.float32))
+            neutral = blue - np.abs(green - blue) - np.abs(red - blue)
+            views = [(neutral, 512, False), (blue, 768, True),
+                     (neutral, 768, False), (2*blue - green, 640, True)]
+        else:
+            return [], None, False
+        return views, gray, foliage
+
+    @staticmethod
+    def _contrast_shape(seed, hsv, gray, foliage):
+        height, width = hsv.shape[:2]
+        short = min(height, width)
+        x, y = seed['offset']
+        mask = seed['mask']
+        h, w = mask.shape
+        if min(x, y, width-x-w, height-y-h) < 4:
+            return False
+        minor, major = sorted(cv2.minAreaRect(cv2.findNonZero(mask))[1])
+        if minor < .01 * short:
+            return False
+        saturation, value = np.median(hsv[y:y+h, x:x+w][mask > 0, 1:], axis=0)
+        if gray is not None:
+            if (major < (2.8 if foliage else 4.) * minor or major > .2 * short
+                    or saturation > 100 or value > (170 if foliage else 110)):
+                return False
+            radius = max(2, round(short / 80))
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1, 2*radius+1))
+            x0, y0 = max(0, x-radius), max(0, y-radius)
+            patch = gray[y0:y+h+radius, x0:x+w+radius]
+            body = np.zeros_like(patch)
+            body[y-y0:y-y0+h, x-x0:x-x0+w] = mask
+            ring = cv2.dilate(body, kernel) > body
+            if not ring.any() or np.median(patch[ring]) - np.median(patch[body > 0]) < 20:
+                return False
+        elif (minor < .02 * short or major < 2 * minor or major < .12 * short
+              or saturation > 60 or value < 90):
+            return False
+        return True
+
+    def recheck_contrast_group(self, view, candidates):
+        """Recover additional outlines only with four matching views of an established group."""
+        height, width = view.shape[:2]
+        short = min(height, width)
+        counted = [c for c in candidates if c.counted]
+        if short < 320 or len(counted) < 2:
+            return 0, 0
+        hsv = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)
+        views, gray, foliage = self._contrast_views(view, hsv, counted)
+        if not views:
+            return 0, 0
+        evidence = []
+        for index, (source, size, turn) in enumerate(views):
+            if np.ptp(source) < 30:
+                return 0, index
+            image = cv2.normalize(source, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
+            if turn:
+                image = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+            proposals = self.predict(cv2.cvtColor(image, cv2.COLOR_GRAY2BGR), size, .55)
+            if not proposals:
+                return 0, index + 1
+            for p in proposals:
+                if turn:
+                    _, top, right, _ = p['box']
+                    p = dict(mask=np.ascontiguousarray(np.rot90(p['mask'])),
+                             offset=(top, height-right), score=p['score'])
+                # Compare the same outer contour that will be drawn and counted.
+                candidate = contour_candidate(p['mask'], p['offset'])
+                if candidate is None:
+                    continue
+                region = contour_region(candidate)
+                area = cv2.countNonZero(region['mask'])
+                if area < .8 * np.count_nonzero(p['mask']):
+                    continue
+                region['score'] = p['score']
+                evidence.append((index, region, area))
+
+        protected = [(c, contour_region(c)) for c in candidates]
+        found = 0
+        for _, seed, area in sorted(evidence, key=lambda item: -item[1]['score']):
+            if seed['score'] < (.7 if gray is not None else .85):
+                break
+            if not self._contrast_shape(seed, hsv, gray, foliage):
+                continue
+            votes = {}
+            for index, p, other_area in evidence:
+                common = intersection(seed, p)
+                if common >= .70 * (area + other_area - common):
+                    votes[index] = max(votes.get(index, 0.), p['score'])
+            if len(votes) != len(views):
+                continue
+
+            review = None
+            for prior, region in protected:
+                common = intersection(seed, region)
+                if not common:
+                    continue
+                other_area = np.count_nonzero(region['mask'])
+                if common <= .25 * min(area, other_area):
+                    continue
+                if (prior.counted or prior.reason != 'low_confidence' or review is not None
+                        or prior.length_px is not None or prior.visible_length_px is not None
+                        or prior.width_px is not None or prior.visible_width_px is not None
+                        or common < .5 * (area + other_area - common)):
+                    break
+                review = prior
+            else:
+                body = contour_candidate(seed['mask'], seed['offset'], reason='local_contrast_recheck')
+                body.counted = True
+                body.count_reason = 'contrast_group_recheck'
+                body.confidence = min(votes.values())
+                if review is None:
+                    candidates.append(body)
+                else:
+                    candidates[next(i for i, c in enumerate(candidates) if c is review)] = body
+                    protected = [(c, r) for c, r in protected if c is not review]
+                protected.append((body, seed))
+                found += 1
+        return found, len(views)
+
     def recheck_dense_groups(self, view, candidates):
         """Compare wide views at different scales when many animals share a frame."""
         if sum(c.counted for c in candidates) < 5:
@@ -1136,6 +1293,7 @@ class LocalInstanceSegmenter:
         # Empty/dark inputs must not inherit the preceding frame's headcount,
         # measurements or recheck evidence in GUI ZIPs and archive CSVs.
         self.last_info={'effective_roi':list(effective),'small_body_search':False,'tile_side_px':None,
+                        'contrast_group_matches':0,'contrast_group_views':0,
                         'crowded_length_holds':0,
                         'measurement_status':'automatic_estimate','detected_count':0,
                         'measurable_count':0,'confidence_threshold':.35,'inference_views':0,
@@ -1272,6 +1430,8 @@ class LocalInstanceSegmenter:
         views += dense_views + supplement_views
         views += checked + dark_views + contrast_views + swap_views + extra_rotations + group_views
         flat_holds = hold_flat_edge_regions(view, candidates)
+        contrast_matches, contrast_calls = self.recheck_contrast_group(view, candidates)
+        views += contrast_calls
         crowded_holds = hold_crowded_lengths(candidates)
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
@@ -1295,6 +1455,7 @@ class LocalInstanceSegmenter:
                         'local_contrast_views':contrast_views,'local_contrast_matches':len(contrast),
                         'dense_group_matches':dense, 'dense_group_views':dense_views,
                         'dark_group_matches':len(supplement),'dark_group_views':supplement_views,
+                        'contrast_group_matches':contrast_matches,'contrast_group_views':contrast_calls,
                         'crowded_length_holds':crowded_holds,
                         'possible_flat_backgrounds':flat_holds,'possible_feed_fragments':feed_holds,'possible_coin_rims':rim_holds,'dark_recheck_views':dark_views,'dark_recheck_matches':len(dark),
                         'tile_edge_review_regions':len(edge_reviews)-confirmed,

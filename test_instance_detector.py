@@ -13,6 +13,88 @@ from instance_geometry import measure_proposals
 from measurement import Settings
 from test_app import headless_app,FakeValue,read_rows
 
+class ContrastGroupTests(unittest.TestCase):
+    def scene(self, background, color, *, small=False):
+        from instance_geometry import contour_candidate
+
+        image = np.full((480, 640, 3), background, np.uint8)
+        candidates = []
+        for x in (105, 235, 365, 515):
+            mask = np.zeros(image.shape[:2], np.uint8)
+            axes = (7, 38) if small else (19, 88)
+            cv2.ellipse(mask, (x, 180), axes, 13, 0, 360, 1, -1)
+            image[mask > 0] = color
+            if x != 515:
+                c = contour_candidate(mask)
+                c.counted = True
+                candidates.append(c)
+        return image, candidates, mask
+
+    def run_check(self, view, group, target, missing=None, scores=(.9, .75, .8, .65)):
+        detector = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        sizes = []
+
+        def predict(image, size, confidence):
+            index = len(sizes)
+            sizes.append(size)
+            self.assertEqual(confidence, .55)
+            if index == missing:
+                return []
+            mask = cv2.rotate(target, cv2.ROTATE_90_CLOCKWISE) if index % 2 else target
+            self.assertEqual(image.shape[:2], mask.shape)
+            x, y, w, h = cv2.boundingRect(mask)
+            p = dict(mask=mask[y:y+h, x:x+w], offset=(x, y), box=(x, y, x+w, y+h),
+                     score=scores[index])
+            return [p, p]  # Repeated detections in one view cannot add votes.
+
+        detector.predict = predict
+        matches, calls = detector.recheck_contrast_group(view, group)
+        self.assertEqual(calls, len(sizes))
+        return matches, sizes
+
+    def test_yellow_grid_matches_all_four_views_and_counts_once(self):
+        view, group, target = self.scene((55, 205, 215), (165, 165, 168))
+        self.assertEqual(self.run_check(view, group, target), (1, [512, 768, 768, 640]))
+        found = group[-1]
+        self.assertTrue(found.counted)
+        self.assertEqual(found.count_reason, 'contrast_group_recheck')
+        self.assertAlmostEqual(found.confidence, .65)
+        self.assertEqual(cv2.boundingRect(np.int32(found.contour)), cv2.boundingRect(target))
+        self.assertIsNone(found.length_px)
+        self.assertIsNone(found.width_px)
+        self.assertIsNone(found.visible_length_px)
+        self.assertEqual(self.run_check(view, group, target)[0], 0)
+        self.assertEqual(len(group), 4)
+
+    def test_one_missing_view_or_no_strong_detection_is_insufficient(self):
+        view, group, target = self.scene((55, 205, 215), (165, 165, 168))
+        for i in range(4):
+            self.assertEqual(self.run_check(view, group, target, missing=i)[0], 0)
+        self.assertEqual(self.run_check(view, group, target, scores=(.8,)*4)[0], 0)
+        self.assertEqual(self.run_check(view, group[:1], target), (0, []))
+
+    def test_replaces_only_an_unmeasured_low_confidence_region(self):
+        from instance_geometry import contour_candidate
+
+        for reason, expected in [('possible_coin_rim', 0), ('possible_feed_fragment', 0),
+                                 ('tile_edge_review', 0), ('low_confidence', 1)]:
+            view, group, target = self.scene((55, 205, 215), (165, 165, 168))
+            review = contour_candidate(target, reason=reason)
+            review.counted = False
+            group.append(review)
+            self.assertEqual(self.run_check(view, group, target)[0], expected)
+            self.assertEqual(len(group), 4)
+            self.assertEqual(group[-1].counted, bool(expected))
+
+    def test_dark_larva_on_neutral_surface_or_leaf_needs_local_contrast(self):
+        for background in [(205, 205, 205), (90, 165, 80)]:
+            view, group, target = self.scene(background, (40, 40, 40), small=True)
+            self.assertEqual(self.run_check(view, group, target)[0], 1)
+            view, group, target = self.scene(background, (40, 40, 40), small=True)
+            view[target > 0] = background
+            self.assertEqual(self.run_check(view, group, target)[0], 0)
+
+
 class CrowdedLengthTests(unittest.TestCase):
     @staticmethod
     def group():
