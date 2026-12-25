@@ -63,6 +63,36 @@ def build(staged, channel, output, model):
         raise ValueError('Review legacy import handling before building')
     files[bootstrap] = files[bootstrap].replace(
         guard, b"if not manifest.get('isolated_beta') and not state.get('legacy_import_checked'):")
+    start = b'def ensure_environment('
+    install = b'    command(pip+'
+    if files[bootstrap].count(start) != 1 or files[bootstrap].count(install) != 2:
+        raise ValueError('Review dependency setup before packaging')
+    retry = """def install_libraries(args, log):
+    # pip versions bundled with Python 3.12 may exit mid-wheel without retrying.
+    for attempt in range(3):
+        timed_out = False
+
+        def report(line):
+            nonlocal timed_out
+            if any(term in line.lower() for term in
+                   ('readtimeout', 'read timed out', 'read operation timed out')):
+                timed_out = True
+            log(line)
+
+        try:
+            return command(args + ['--timeout', '120', '--retries', '3'], report)
+        except SetupError as exc:
+            if not timed_out:
+                raise
+            if attempt == 2:
+                raise SetupError('ライブラリの受信が3回タイムアウトしました。通信が安定したら同じBATを開き直してください。') from exc
+            log(f'受信が途切れました。自動で再試行します（{attempt + 2}/3）。')
+            time.sleep(2 ** (attempt + 1))
+
+
+""".encode('utf-8')
+    files[bootstrap] = files[bootstrap].replace(start, retry + start).replace(
+        install, b'    install_libraries(pip+')
     hook = b"    if not config.get('feed_url'): return None"
     if files[bootstrap].count(hook) != 1:
         raise ValueError('Review the online update hook before packaging')
