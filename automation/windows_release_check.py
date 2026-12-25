@@ -52,12 +52,12 @@ def close_gui(pid,expected_version):
 def check_portable_beta(staged, channel, base, env, model):
     """Exercise the distributable ZIP, independent of the signed release folder."""
     from portable_beta import build, unpack_release
-    archive = base / ('kaiko-v14-beta2-' + channel + '.zip')
+    archive = base / ('kaiko-v14-auto-' + channel + '.zip')
     info = build(staged, channel, archive, model)
     root = base / ('beta ' + channel + ' 蚕 & テスト')
     manifest = unpack_release(archive.read_bytes(), info, root)
     assert manifest['isolated_beta'] and manifest['storage_mode'] == 'portable'
-    assert not json.loads((root / '_internal/update_channel.json').read_bytes())['feed_url']
+    assert json.loads((root / '_internal/update_channel.json').read_bytes())['beta_updates'] == 1
     bat = root / '蚕チェック.bat'
     assert list(root.rglob('*.bat')) == [bat]
     raw = bat.read_bytes()
@@ -82,6 +82,9 @@ def check_portable_beta(staged, channel, base, env, model):
         if attempt == 0:
             marker.parent.mkdir(exist_ok=True)
             marker.write_bytes(b'local beta test')
+            subprocess.run([sys.executable, '-I', '-X', 'utf8',
+                            str(SOURCE / 'automation/check_beta_update.py'), str(root)],
+                           env=env, cwd=base, check=True, timeout=60)
         else:
             assert marker.read_bytes() == b'local beta test'
     assert runtime[0] == runtime[1] and runtime[0].startswith('runtime/')

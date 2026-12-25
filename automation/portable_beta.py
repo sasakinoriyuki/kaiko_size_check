@@ -1,4 +1,4 @@
-"""Build an isolated, unsigned test edition using a verified staged candidate."""
+"""Build an isolated Windows beta with opt-in updates, separate from production."""
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -7,7 +7,8 @@ import zipfile
 
 from secure_updates import read_package, unpack_release
 
-VERSION = 'v14-beta.2'
+RELEASE = json.loads(Path(__file__).with_name('beta_release.json').read_bytes())
+VERSION = RELEASE['version']
 MODEL = 'silkworm_dsri.pt'
 MODEL_SHA = 'ddd6e7d9fb2911588f4e6d13fc78a2680f585c95ec13c1e651ba6b3197a8e217'
 BAT = '蚕チェック.bat'
@@ -62,13 +63,24 @@ def build(staged, channel, output, model):
         raise ValueError('Review legacy import handling before building')
     files[bootstrap] = files[bootstrap].replace(
         guard, b"if not manifest.get('isolated_beta') and not state.get('legacy_import_checked'):")
+    hook = b"    if not config.get('feed_url'): return None"
+    if files[bootstrap].count(hook) != 1:
+        raise ValueError('Review the online update hook before packaging')
+    files[bootstrap] = files[bootstrap].replace(hook, (
+        b"    if config.get('beta_updates') == 1:\n"
+        b"        from beta_updates import choose_beta\n"
+        b"        return choose_beta(package, current_sequence, root, log)\n" + hook))
+    files['_internal/update_channel.json'] = b'{"schema":1,"feed_url":"","beta_updates":1}'
+    files['_internal/beta_updates.py'] = (Path(__file__).resolve().parents[1] / 'beta_updates.py').read_bytes()
     title = '学校用' if school else '自宅用'
     runtime = (r'学校用は X:\python 3.12\python.exe を使います。Xドライブを接続してください。'
                if school else '自宅用は64ビット版のPython 3.12を探し、必要なら自動で準備します。')
     guide = f"""蚕チェック　{VERSION}　{title}（Windows 64ビット）
 
 1　起動
-ZIPを短いパスの新しいフォルダにすべて展開してください。以前の版に上書きしないでください。
+新規利用は、ZIPを短いパスの新しいフォルダにすべて展開してください。
+β1・β2からの移行は、同じ用途の版を使い、アプリと改善モードを閉じてから
+BATのあるフォルダに一度だけ上書き展開できます。正式版には上書きしないでください。
 「蚕チェック.bat」を開きます。初回は無料のライブラリを取得するため、ネット接続が必要です。
 {runtime}
 2回目からも同じBATを使います。準備後はフォルダを移動しないでください。
@@ -89,9 +101,12 @@ ZIPを短いパスの新しいフォルダにすべて展開してください�
 実寸の誤差は未検証です。
 
 4　保存と終了
-このベータ版は未署名です。正式版の自動更新と過去データの自動取り込みは無効です。
+以後はBAT起動時にGitHubのベータ版を確認し、Windows試験に合格した変更を自動取得します。
+ベータ版は正式版の署名とは別に、GitHubの配布元・試験結果・ファイルのハッシュを確認します。
+通信できない場合は手元の版を使います。自動更新を止めるにはBATと同じ場所に「更新停止.txt」を置きます。
+更新できるのは対応するプログラム部分です。起動方式やライブラリの大きな変更は別途案内します。
 記録は展開先の data、準備の記録は logs に保存します。撮影データや診断ファイルは公開しないでください。
-終了後は以前のフォルダのBATで元の版に戻れます。ベータ版の記録を残す場合は data を保管してください。
+ベータ版の記録を残す場合は data を保管してください。
 """
     files['はじめに.txt'] = guide.replace('\n', '\r\n').encode('utf-8-sig')
     files['_internal/ONE_CLICK.md'] = guide.encode()
@@ -100,7 +115,12 @@ ZIPを短いパスの新しいフォルダにすべて展開してください�
         if name.endswith('.py'):
             files[name] = body.replace(b'\r\n', b'\n')
     manifest.pop('entrypoint', None)
-    manifest.update(version=VERSION, auto_update_channel='not-configured', isolated_beta=True,
+    from beta_updates import SOURCES
+    actual = {n: sha256(files['_internal/' + n]).hexdigest() for n in SOURCES}
+    if RELEASE['files'] != actual:
+        raise ValueError('Regenerate the beta release descriptor after source changes')
+    manifest.update(version=VERSION, release_sequence=RELEASE['release_sequence'],
+                    auto_update_channel='windows-beta', isolated_beta=True,
                     files={n: sha256(body).hexdigest() for n, body in files.items()})
     files[MANIFEST] = json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False).encode()
     stream = BytesIO()
