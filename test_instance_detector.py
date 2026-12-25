@@ -107,6 +107,77 @@ class ContrastGroupTests(unittest.TestCase):
             self.assertEqual(self.run_check(view, group, target)[0], 0)
 
 
+    def paired_scene(self):
+        from instance_geometry import contour_candidate
+        view, group, target = self.scene((55, 205, 215), (165, 165, 168))
+        for x in (120, 320):
+            mask = np.zeros_like(target)
+            cv2.ellipse(mask, (x, 390), (17, 60), 10, 0, 360, 1, -1)
+            view[mask > 0] = (165, 165, 168)
+            c = contour_candidate(mask)
+            c.counted = True
+            group.append(c)
+        return view, group, target
+
+    def paired_check(self, view, group, target, indices, score=.90):
+        detector = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        calls = []
+        def predict(image, size, confidence):
+            i = len(calls)
+            calls.append(size)
+            mask = target if i in indices else np.roll(target, -410, axis=1)
+            if i in (1, 3, 4, 6):
+                mask = cv2.rotate(mask, cv2.ROTATE_90_CLOCKWISE)
+            self.assertEqual(image.shape[:2], mask.shape)
+            x, y, w, h = cv2.boundingRect(mask)
+            p = dict(mask=mask[y:y+h, x:x+w], offset=(x, y), box=(x, y, x+w, y+h),
+                     score=score)
+            return [p, p]
+
+        detector.predict = predict
+        matches, total = detector.recheck_contrast_group(view, group)
+        self.assertEqual(calls, [512, 768, 768, 640] * 2)
+        self.assertEqual(total, 8)
+        return matches
+
+    def test_complementary_angles_add_one_count_only_and_keep_existing_masks(self):
+        view, group, target = self.paired_scene()
+        prior = [c.contour.copy() for c in group]
+        self.assertEqual(self.paired_check(view, group, target, {0, 1, 2, 4, 6}), 1)
+        self.assertEqual(len(group), 6)
+        self.assertTrue(group[-1].counted)
+        self.assertEqual(cv2.boundingRect(np.int32(group[-1].contour)), cv2.boundingRect(target))
+        self.assertIsNone(group[-1].length_px)
+        self.assertIsNone(group[-1].width_px)
+        self.assertIsNone(group[-1].visible_length_px)
+        self.assertEqual(self.paired_check(view, group, target, set(range(8))), 0)
+        for first, last in zip(prior, group):
+            np.testing.assert_array_equal(first, last.contour)
+
+    def test_complementary_views_require_distinct_votes_both_angles_and_a_strong_peak(self):
+        for indices, score in [({0, 1, 2, 4}, .95), ({0, 2, 4, 5, 7}, .95),
+                               ({0, 1, 2, 4, 6}, .82)]:
+            view, group, target = self.paired_scene()
+            self.assertEqual(self.paired_check(view, group, target, indices, score), 0)
+            self.assertEqual(len(group), 5)
+
+    def test_complementary_edge_needs_an_unmeasured_review_and_respects_vetoes(self):
+        from instance_geometry import contour_candidate
+        for reason, expected in [(None, 0), ('low_confidence', 1), ('possible_coin_rim', 0),
+                                 ('possible_feed_fragment', 0), ('tile_edge_review', 0)]:
+            view, group, target = self.paired_scene()
+            x, _, width, _ = cv2.boundingRect(target)
+            view[target > 0] = (55, 205, 215)
+            target = np.roll(target, target.shape[1] - x - width, axis=1)
+            view[target > 0] = (165, 165, 168)
+            if reason:
+                review = contour_candidate(target, reason=reason)
+                review.counted = False
+                group.append(review)
+            self.assertEqual(self.paired_check(view, group, target, {0, 1, 2, 4, 6}), expected)
+            self.assertEqual(len(group), 5 + int(bool(reason)))
+            self.assertEqual(sum(c.counted for c in group), 5 + expected)
+
 class CrowdedLengthTests(unittest.TestCase):
     @staticmethod
     def group():

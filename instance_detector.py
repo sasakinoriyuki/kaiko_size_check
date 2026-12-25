@@ -927,7 +927,7 @@ class LocalInstanceSegmenter:
         return views, gray, foliage
 
     @staticmethod
-    def _contrast_shape(seed, hsv, gray, foliage):
+    def _contrast_shape(seed, hsv, gray, foliage, *, paired=False):
         height, width = hsv.shape[:2]
         short = min(height, width)
         x, y = seed['offset']
@@ -935,7 +935,7 @@ class LocalInstanceSegmenter:
         h, w = mask.shape
         margin = min(x, y, width-x-w, height-y-h)
         # Near a tray wall require stronger support and keep the body count-only.
-        if margin < 0 or (margin < 4 and (gray is not None or seed['score'] < .9)):
+        if margin < 0 or (margin < 4 and (gray is not None or (not paired and seed['score'] < .9))):
             return False
         minor, major = sorted(cv2.minAreaRect(cv2.findNonZero(mask))[1])
         if minor < .01 * short:
@@ -954,13 +954,14 @@ class LocalInstanceSegmenter:
             ring = cv2.dilate(body, kernel) > body
             if not ring.any() or np.median(patch[ring]) - np.median(patch[body > 0]) < 20:
                 return False
-        elif (minor < .02 * short or major < 2 * minor or major < .12 * short
+        elif (minor < .02 * short or major < (1.8 if paired else 2) * minor
+              or major < (.15 if paired else .12) * short
               or saturation > 60 or value < 90):
             return False
         return True
 
     def recheck_contrast_group(self, view, candidates):
-        """Recover additional outlines only with four matching views of an established group."""
+        """Check the original four views first and preserve their decisions."""
         height, width = view.shape[:2]
         short = min(height, width)
         counted = [c for c in candidates if c.counted]
@@ -971,15 +972,28 @@ class LocalInstanceSegmenter:
         if not views:
             return 0, 0
         evidence = []
-        for index, (source, size, turn) in enumerate(views):
+        calls = self._collect_contrast_views(views, height, evidence)
+        if calls < len(views):
+            return 0, calls
+        found = self._accept_contrast(evidence, views, hsv, gray, foliage, candidates)
+        if gray is None and len(counted) + found >= 5:
+            extra = [(src, size, not turn) for src, size, turn in views]
+            calls += self._collect_contrast_views(extra, height, evidence, start=len(views))
+            if calls == len(views) + len(extra):
+                found += self._accept_contrast(evidence, views + extra, hsv, gray, foliage,
+                                               candidates, paired=True)
+        return found, calls
+
+    def _collect_contrast_views(self, views, height, evidence, start=0):
+        for index, (source, size, turn) in enumerate(views, start):
             if np.ptp(source) < 30:
-                return 0, index
+                return index - start
             image = cv2.normalize(source, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
             if turn:
                 image = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
             proposals = self.predict(cv2.cvtColor(image, cv2.COLOR_GRAY2BGR), size, .55)
-            if not proposals:
-                return 0, index + 1
+            if not proposals and not start:
+                return index + 1
             for p in proposals:
                 if turn:
                     _, top, right, _ = p['box']
@@ -996,19 +1010,38 @@ class LocalInstanceSegmenter:
                 region['score'] = p['score']
                 evidence.append((index, region, area))
 
+        return len(views)
+
+    def _accept_contrast(self, evidence, views, hsv, gray, foliage, candidates, *, paired=False):
+        height, width = hsv.shape[:2]
+        short = min(height, width)
         protected = [(c, contour_region(c)) for c in candidates]
         found = 0
         for _, seed, area in sorted(evidence, key=lambda item: -item[1]['score']):
             if seed['score'] < (.7 if gray is not None else .85):
                 break
-            if not self._contrast_shape(seed, hsv, gray, foliage):
+            if not self._contrast_shape(seed, hsv, gray, foliage, paired=paired):
                 continue
+            if paired:
+                # The complementary search checks long, neutral bodies on yellow grids.
+                x, y = seed['offset']
+                h, w = seed['mask'].shape
+                major = max(cv2.minAreaRect(cv2.findNonZero(seed['mask']))[1])
+                near_edge = min(x, y, width-x-w, height-y-h) < max(4, .02 * major)
             votes = {}
             for index, p, other_area in evidence:
                 common = intersection(seed, p)
-                if common >= .70 * (area + other_area - common):
+                if common >= (.65 if paired else .70) * (area + other_area - common):
                     votes[index] = max(votes.get(index, 0.), p['score'])
-            if len(votes) != len(views):
+            if paired:
+                # Each transformation votes once. Require support at both angles,
+                # including a matching pair for the same channel and resolution.
+                turns = sum(views[k][2] for k in votes)
+                if (len(votes) < 5 or min(turns, len(votes)-turns) < 2
+                        or sum(score >= .75 for score in votes.values()) < 2
+                        or not any(k in votes and k+4 in votes for k in range(4))):
+                    continue
+            elif len(votes) != len(views):
                 continue
 
             review = None
@@ -1026,6 +1059,8 @@ class LocalInstanceSegmenter:
                     break
                 review = prior
             else:
+                if paired and review is None and (near_edge or major < .30 * short):
+                    continue
                 body = contour_candidate(seed['mask'], seed['offset'], reason='local_contrast_recheck')
                 body.counted = True
                 body.count_reason = 'contrast_group_recheck'
@@ -1037,7 +1072,7 @@ class LocalInstanceSegmenter:
                     protected = [(c, r) for c, r in protected if c is not review]
                 protected.append((body, seed))
                 found += 1
-        return found, len(views)
+        return found
 
     def recheck_dense_groups(self, view, candidates):
         """Compare wide views at different scales when many animals share a frame."""

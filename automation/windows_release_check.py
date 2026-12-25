@@ -52,7 +52,7 @@ def close_gui(pid,expected_version):
 def check_portable_beta(staged, channel, base, env, model):
     """Exercise the distributable ZIP, independent of the signed release folder."""
     from portable_beta import build, unpack_release
-    archive = base / ('kaiko-v14-beta1-' + channel + '.zip')
+    archive = base / ('kaiko-v14-beta2-' + channel + '.zip')
     info = build(staged, channel, archive, model)
     root = base / ('beta ' + channel + ' 蚕 & テスト')
     manifest = unpack_release(archive.read_bytes(), info, root)
@@ -194,12 +194,18 @@ def run(channel):
                     fixture_code = (
                         "import sys, unittest; sys.path[:0] = sys.argv[1:3];"
                         "suite = unittest.defaultTestLoader.loadTestsFromNames(["
+                        "'test_instance_detector.ContrastGroupTests."
+                        "test_complementary_angles_add_one_count_only_and_keep_existing_masks',"
+                        "'test_instance_detector.ContrastGroupTests."
+                        "test_complementary_views_require_distinct_votes_both_angles_and_a_strong_peak',"
+                        "'test_instance_detector.ContrastGroupTests."
+                        "test_complementary_edge_needs_an_unmeasured_review_and_respects_vetoes',"
                         "'test_instance_detector.InstanceTests."
                         "test_clipped_tiles_add_one_review_outline_without_counting_or_measuring',"
                         "'test_instance_detector.InstanceTests."
                         "test_tile_review_confirmation_requires_two_views_and_holds_length']);"
                         "result = unittest.TextTestRunner(verbosity=2).run(suite);"
-                        "raise SystemExit(not result.wasSuccessful() or result.testsRun != 2)"
+                        "raise SystemExit(not result.wasSuccessful() or result.testsRun != 5)"
                     )
                     subprocess.run([str(interpreter),'-I','-X','utf8','-c',fixture_code,
                                     str(staged/'_internal'),str(SOURCE)],
