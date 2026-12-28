@@ -114,3 +114,140 @@ def choose_beta(package, current, root, log, fetch=fetch_url):
             shutil.rmtree(stage, ignore_errors=True)
         log('更新を確認できないため、手元の版を使います。(' + type(exc).__name__ + ')')
         return None
+
+
+# Only the installed GUI calls this, after it has reported a successful start.
+def _plain(path):
+    if is_link(path):
+        return False
+    return path.resolve() == path
+
+
+def _children(folder):
+    if folder.is_dir() and _plain(folder):
+        return list(folder.iterdir())
+    return []
+
+
+def _remove_owned(folder, accept):
+    """Refuse the entire tree on any unfamiliar file or redirected subfolder."""
+    import os
+    if not _plain(folder):
+        return
+    def fail(exc):
+        raise exc
+    for base, dirs, names in os.walk(folder, onerror=fail):
+        for item in dirs + names:
+            path = Path(base) / item
+            if is_link(path) or item.casefold() in {'data', 'logs', 'backups', 'output'}:
+                return
+        for item in names:
+            path = Path(base) / item
+            if not path.is_file() or not accept(path.relative_to(folder).as_posix(), path):
+                return
+    shutil.rmtree(folder)
+
+
+def _trim_backups(root):
+    completed = []
+    for folder in _children(root / 'backups'):
+        if not re.fullmatch(r'self_model_\d{8}_\d{6}_[a-z0-9_]{8}', folder.name):
+            continue
+        try:
+            record = folder / '_kaiko_backup/record.json'
+            if not _plain(record) or record.stat().st_size > 256000:
+                continue
+            info = strict_json(record.read_bytes())
+            if info['status'] != 'complete' or Path(info['target']) != root:
+                continue
+            hashes = {f['path']: f['original_sha256'] for f in info['files'] if f['existed']}
+            if MANIFEST not in hashes or '_internal/app.py' not in hashes:
+                continue
+            completed.append((record.stat().st_mtime_ns, folder, hashes))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    for _, folder, hashes in sorted(completed, reverse=True)[1:]:
+        def original(name, path):
+            if name == '_kaiko_backup/record.json':
+                return True
+            return (name in hashes and (name.startswith('_internal/') or name == 'はじめに.txt')
+                    and hashlib.sha256(path.read_bytes()).hexdigest() == hashes[name])
+        _remove_owned(folder, original)
+
+
+def _trim_runtime(root, active):
+    import time
+    runtime = root / 'runtime'
+    if not _plain(runtime):
+        return
+    installer = runtime / 'Downloads/python-3.12.10-amd64.exe'
+    if (installer.is_file() and _plain(installer) and (runtime / 'Python312/python.exe').is_file()
+            and hashlib.sha256(installer.read_bytes()).hexdigest() ==
+            '67b5635e80ea51072b87941312d00ec8927c4db9ba18938f7ad2d27b328b95fb'):
+        installer.unlink()
+    for cache in _children(runtime / 'pip-cache'):
+        if cache.name in ('http', 'http-v2') and cache.is_dir():
+            _remove_owned(cache, lambda n, p: re.fullmatch(r'(?:[a-f0-9]/){5}[a-f0-9]{56}(?:\.body)?', n))
+    for folder in _children(runtime / 'retired'):
+        if (re.fullmatch(re.escape(active.name) + r'_[a-f0-9]{8}', folder.name)
+                and _plain(folder) and _plain(folder / 'pyvenv.cfg')
+                and (folder / 'pyvenv.cfg').is_file()
+                and 'include-system-site-packages' in (folder / 'pyvenv.cfg').read_text(errors='replace')
+                and {p.name for p in folder.iterdir()} <= {'Lib', 'Scripts', 'Include', 'pyvenv.cfg', 'share'}):
+            _remove_owned(folder, lambda n, p: n == 'Lib/site-packages/pip/_vendor/certifi/cacert.pem'
+                          or p.suffix.lower() not in
+                          {'.jpg', '.jpeg', '.png', '.mp4', '.avi', '.zip', '.csv', '.pem', '.key'})
+    cutoff = time.time() - 86400
+    for file in _children(runtime / 'Downloads'):
+        if (re.fullmatch('[0-9a-f]{32}[.]download', file.name) and _plain(file)
+                and file.is_file() and file.stat().st_mtime < cutoff):
+            file.unlink()
+    for folder in _children(runtime / 'tmp'):
+        if (re.fullmatch(r'pip-(unpack|build-tracker|install|ephem-wheel-cache)-[a-z0-9_]{8}', folder.name)
+                and folder.is_dir() and _plain(folder) and folder.stat().st_mtime < cutoff):
+            _remove_owned(folder, lambda n, p: p.name.endswith(('.whl', '.whl.metadata')))
+    for folder in _children(root / 'updates'):
+        if (re.fullmatch('beta_[a-z0-9_]{8}', folder.name) and folder.is_dir()
+                and _plain(folder) and folder.stat().st_mtime < cutoff):
+            try:
+                info = read_package(folder)
+                if info.get('isolated_beta'):
+                    _remove_owned(folder, lambda n, p: n == MANIFEST or n in info['files'])
+            except (ValueError, OSError, KeyError, TypeError):
+                continue
+
+
+def cleanup_after_launch(root, environment):
+    from instance_lock import FileLock
+    root = Path(root).resolve()
+    try:
+        if not _plain(root / '_internal/data') or (root / '清掃停止.txt').exists():
+            return
+        lock = root / '_internal/data/.setup.lock'
+        if not _plain(lock):
+            return
+        with FileLock(lock):
+            info = read_package(root)
+            state = strict_json((root / '_internal/data/install_state.json').read_bytes())
+            active = state['active_environment']
+            if (info.get('auto_update_channel') != 'windows-beta' or not info.get('isolated_beta')
+                    or info.get('storage_mode') != 'portable'
+                    or state['installed_sequence'] != sequence(info)
+                    or not re.fullmatch('runtime/venvs/[0-9a-f]{20}', active)
+                    or root / active != Path(environment).resolve()
+                    or not (root / active / 'Scripts/python.exe').is_file()):
+                return
+            for prefix in ('setup', 'app'):
+                logs = sorted((p for p in _children(root / 'logs')
+                               if re.fullmatch(prefix + r'_\d{8}_\d{6}\.txt', p.name)
+                               and p.is_file() and _plain(p)), reverse=True)
+                for old in logs[3:]:
+                    try:
+                        old.unlink()
+                    except OSError:
+                        pass
+            _trim_backups(root)
+            _trim_runtime(root, root / active)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        # Cleanup is optional. A busy, incomplete or linked install is left alone.
+        return

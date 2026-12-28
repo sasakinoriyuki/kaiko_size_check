@@ -136,6 +136,13 @@ class App:
         self.set_static(demo_frame(), self.source)
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.after(50, self.tick)
+        if (storage_root and os.environ.get('KAIKO_ONE_CLICK') == '1'
+                and BASE == Path(storage_root) / '_internal' and os.environ.get('KAIKO_VENV_PATH')
+                and (BASE / 'beta_updates.py').is_file()):
+            from beta_updates import cleanup_after_launch
+            worker = threading.Thread(target=cleanup_after_launch,
+                                      args=(storage_root, os.environ['KAIKO_VENV_PATH']), daemon=True)
+            root.after(2500, worker.start)
         archive_config=self.data/'archive_batch/config.json'
         try:
             if archive_config.is_file() and json.loads(archive_config.read_text(encoding='utf-8')).get('auto_start'):

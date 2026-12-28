@@ -77,6 +77,18 @@ def check(root):
     assert (root / '蚕チェック.bat').read_bytes() == bat
     assert marker.read_bytes() == b'local beta test'
     assert beta.read_package(root) == current
+    # Run installed cleanup against disposable fixtures on both Windows profiles.
+    logs = [root / 'logs' / f'setup_20000101_00000{i}.txt' for i in range(5)]
+    for item in logs:
+        item.write_text('fixture')
+    cache = root / 'runtime/pip-cache/http-v2/a/b/c/d/e' / ('a' * 56 + '.body')
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_bytes(b'test')
+    beta.cleanup_after_launch(root, environment)
+    assert not logs[0].exists() and not logs[1].exists() and not cache.exists()
+    assert marker.read_bytes() == b'local beta test'
+    assert beta.read_package(root) == current
+    print('Cleanup passed on installed beta.', flush=True)
     print('Beta update, rejection, pause, data retention and rollback passed.', flush=True)
 
 
