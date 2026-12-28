@@ -33,6 +33,25 @@ def run(installed_root,expected_version,rounds=3,coin_trial=False):
     baseline={};results=[]
     try:
         app=App(root);assert expected_version in root.title()
+        if hasattr(app, "resolution"):
+            from app import open_camera_stream
+            from unittest.mock import MagicMock
+            assert __import__("ctypes").windll.user32.IsProcessDPIAware()
+            assert "px" in app.resolution.get()
+            for attempt in range(3):
+                devices = [MagicMock() for _ in range(attempt+1)]
+                for device in devices:
+                    device.read.return_value = (False, None)
+                frame = np.zeros((12, 16, 3), np.uint8)
+                devices[-1].read.return_value = (True, frame)
+                with patch.object(cv2, "VideoCapture", side_effect=devices):
+                    stream, first = open_camera_stream(0, cv2.CAP_DSHOW)
+                assert stream is devices[-1] and first is frame
+                for device in devices[:-1]:
+                    device.release.assert_called_once()
+                devices[0].set.assert_any_call(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+                if attempt == 2:
+                    devices[-1].set.assert_not_called()
         if hasattr(app, 'compact_toolbar'):
             root.update()
             original = root.geometry()

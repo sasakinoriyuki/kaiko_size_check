@@ -10,6 +10,15 @@ import re
 import threading
 import tempfile
 import time
+# The BAT launcher imports this module before creating the first Tk window.
+# System DPI awareness keeps Tk 8.6 at the primary display's native density.
+if os.name == "nt":
+    import ctypes
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except (AttributeError, OSError):
+        pass
+
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import uuid
@@ -38,6 +47,26 @@ def application_version(base=BASE):
     except (OSError,ValueError,AttributeError):return ''
 
 
+def open_camera_stream(index, backend):
+    """Keep the first working stream and its actual first frame."""
+    for mode in ((1920, 1080), (1280, 720), None):
+        cap = None
+        try:
+            cap = cv2.VideoCapture(index, backend)
+            if cap.isOpened():
+                if mode:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, mode[0])
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, mode[1])
+                ok, frame = cap.read()
+                if ok and frame is not None and frame.size:
+                    return cap, frame
+        except cv2.error:
+            pass
+        if cap is not None:
+            cap.release()
+    return None, None
+
+
 class Capture:
     """Keep only the latest frame; avoid a growing video latency buffer."""
     def __init__(self, source, camera=False):
@@ -53,14 +82,14 @@ class Capture:
         cap = None
         try:
             backend = cv2.CAP_DSHOW if self.camera and os.name == "nt" else cv2.CAP_ANY
-            cap = cv2.VideoCapture(self.source, backend)
-            if not cap.isOpened():
+            first = None
+            if self.camera:
+                cap, first = open_camera_stream(self.source, backend)
+            else:
+                cap = cv2.VideoCapture(self.source, backend)
+            if cap is None or not cap.isOpened():
                 self.terminal = "映像を開けません。カメラ番号・OBSの使用状況を確認してください。"
                 return
-            if self.camera:
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             fps = cap.get(cv2.CAP_PROP_FPS)
             fps = fps if 1 <= fps <= 120 else 30
             due = time.monotonic()
@@ -69,7 +98,10 @@ class Capture:
                     self.stop.wait(0.03)
                     due = time.monotonic()
                     continue
-                ok, frame = cap.read()
+                if first is not None:
+                    ok, frame, first = True, first, None
+                else:
+                    ok, frame = cap.read()
                 if not ok:
                     self.terminal = "映像が途切れました。再接続してください。" if self.camera else "録画の終端です。"
                     break
@@ -99,7 +131,10 @@ class App:
         self.root = root
         self.app_version=application_version()
         root.title("蚕CHANNEL 頭数・体長チェック — " + ("学校用・" if os.environ.get('KAIKO_SCHOOL_MODE') == '1' else '') + "1〜5齢 自動解析・試験版" + (" / "+self.app_version if self.app_version else ''))
-        root.geometry(f"{min(1320, root.winfo_screenwidth()-48)}x{min(840, root.winfo_screenheight()-110)}")
+        self.density = max(1.0, root.winfo_fpixels("1i") / 96)
+        width = min(round(1320*self.density), root.winfo_screenwidth()-48)
+        height = min(round(840*self.density), root.winfo_screenheight()-round(110*self.density))
+        root.geometry(f"{width}x{height}")
         root.minsize(720, 480)
         self.capture = None
         self.frame = None
@@ -176,6 +211,17 @@ class App:
             ttk.Button(top, text=title, width=-1, command=action).pack(side="left", padx=2)
         more = ttk.Menubutton(top, text="その他", width=-1)
         more.pack(side="right", padx=2)
+        buttons = top.winfo_children()[:-1]
+        titles = [b.cget("text") for b in buttons]
+        full_width = sum(b.winfo_reqwidth() for b in top.winfo_children()) + 40
+
+        def fit_toolbar(event):
+            labels = titles if event.width >= full_width else ("開く", "カメラ", "停止／再生", "1円玉")
+            for button, title in zip(buttons, labels):
+                if button.cget("text") != title:
+                    button.configure(text=title)
+
+        top.bind("<Configure>", fit_toolbar)
         menu = tk.Menu(more, tearoff=False)
         more.configure(menu=menu)
         settings = tk.Toplevel(self.root)
@@ -282,13 +328,24 @@ class App:
         self.canvas.bind("<Button-3>", self.click)
         self.canvas.bind("<Configure>", lambda event: self.render())
         panel = ttk.Notebook(content, width=300, height=1)
+
+        def fit_panel(event):
+            target = max(300, min(round(300*self.density), int(event.width*.34)))
+            if panel.winfo_pixels(panel.cget("width")) != target:
+                panel.configure(width=target)
+
+        content.bind("<Configure>", fit_panel)
         panel.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
         side = ttk.Frame(panel, padding=4)
         chart_tab = ttk.Frame(panel, padding=4)
         panel.add(side, text="測定結果")
         panel.add(chart_tab, text="グラフ・凡例")
         self.result = tk.StringVar()
-        ttk.Label(side, textvariable=self.result, justify="left", wraplength=282).pack(anchor="w")
+        summary = ttk.Label(side, textvariable=self.result, justify="left", wraplength=282)
+        summary.pack(anchor="w", fill="x")
+        side.bind("<Configure>", lambda event: summary.configure(wraplength=max(240, event.width-14)))
+        self.resolution = tk.StringVar()
+        ttk.Label(side, textvariable=self.resolution).pack(anchor="w")
         listing = ttk.LabelFrame(side, text="個体サイズ（体長×体幅）", padding=2)
         listing.pack(fill="both", expand=True, pady=4)
         self.items = tk.Listbox(listing, width=1, height=1)
@@ -1163,6 +1220,7 @@ class App:
             return
         self.canvas.delete("all")
         if self.frame is None:
+            self.resolution.set("")
             self.canvas.create_text(max(320,self.canvas.winfo_width())/2,
                                     max(240,self.canvas.winfo_height())/2,
                                     text="画像・録画を開くか、カメラを接続してください。",
@@ -1228,7 +1286,11 @@ class App:
         self.display_scale = min(max(1, self.canvas.winfo_width()) / w,
                                  max(1, self.canvas.winfo_height()) / h, 1.5)
         size = (max(1, int(w * self.display_scale)), max(1, int(h * self.display_scale)))
-        image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).resize(size, Image.Resampling.BILINEAR)
+        self.resolution.set(f"入力  {w} × {h} px")
+        image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        if size != image.size:
+            method = Image.Resampling.LANCZOS if self.display_scale < 1 else Image.Resampling.BICUBIC
+            image = image.resize(size, method)
         self.photo = ImageTk.PhotoImage(image)
         self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
         self.draw_chart()
