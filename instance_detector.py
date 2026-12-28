@@ -101,6 +101,73 @@ def contour_region(c):
     cv2.fillPoly(mask, [pts - np.int32([x, y])], 1)
     return dict(mask=mask, offset=(x, y))
 
+def _pixels_in_region(source, region):
+    """Project a cropped source mask onto another crop without resizing."""
+    x, y = region['offset']
+    h, w = region['mask'].shape
+    sx, sy = source['offset']
+    mask = source['mask']
+    sh, sw = mask.shape
+    left, top = max(x, sx), max(y, sy)
+    right, bottom = min(x+w, sx+sw), min(y+h, sy+sh)
+    result = np.zeros((h, w), bool)
+    if left < right and top < bottom:
+        result[top-y:bottom-y, left-x:right-x] = mask[top-sy:bottom-sy, left-sx:right-sx] > 0
+    return result
+
+
+def measure_confirmed_segments(candidates):
+    """Report one visible segment inside both detections, never a full size."""
+    from visible_measurement import _visible_runs
+    from measurement import polyline_length
+
+    regions = {}
+    found = 0
+    for i, c in enumerate(candidates):
+        pair = getattr(c, '_visible_pair', None)
+        if pair is None:
+            continue
+        del c._visible_pair
+        if not c.counted or c.length_px is not None or c.visible_length_px is not None:
+            continue
+        region = contour_region(c)
+        body = region['mask'] > 0
+        common = body & _pixels_in_region(pair[0], region) & _pixels_in_region(pair[1], region)
+        area = int(body.sum())
+        if common.sum() < .65 * area:
+            continue
+        for j, neighbor in enumerate(candidates):
+            if i == j or not neighbor.counted:
+                continue
+            if j not in regions:
+                regions[j] = contour_region(neighbor)
+            if intersection(region, regions[j]):
+                common &= ~_pixels_in_region(regions[j], region)
+        # Never sum pieces or bridge a gap filled by centreline smoothing.
+        x, y = region['offset']
+        minimum = max(8., .5 * max(common.shape))
+        pieces = []
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(common.astype(np.uint8), 8)
+        for label in range(1, count):
+            if stats[label, cv2.CC_STAT_AREA] < max(20, area * .25):
+                continue
+            component = labels == label
+            part = measure_mask(component, (x, y))
+            if part is None or part.length_px is None:
+                continue
+            for path in _visible_runs(part.path, (x, y), ~component):
+                length = polyline_length(path)
+                if length >= minimum:
+                    pieces.append((length, path))
+        if pieces:
+            c.visible_length_px, c.visible_path = max(pieces, key=lambda item: item[0])
+            c.visible_note = 'two_view_visible_segment_overlap_excluded'
+            c.visible_width_px = None
+            c.width_evaluated = True
+            found += 1
+    return found
+
+
 def hold_crowded_lengths(candidates):
     """Keep the count when a body overlaps one neighbour and ends beside another."""
     counted = [c for c in candidates if c.counted]
@@ -1008,6 +1075,7 @@ class LocalInstanceSegmenter:
                 if area < .8 * np.count_nonzero(p['mask']):
                     continue
                 region['score'] = p['score']
+                region['source_mask'] = dict(mask=p['mask'], offset=p['offset'])
                 evidence.append((index, region, area))
 
         return len(views)
@@ -1017,7 +1085,7 @@ class LocalInstanceSegmenter:
         short = min(height, width)
         protected = [(c, contour_region(c)) for c in candidates]
         found = 0
-        for _, seed, area in sorted(evidence, key=lambda item: -item[1]['score']):
+        for origin, seed, area in sorted(evidence, key=lambda item: -item[1]['score']):
             if seed['score'] < (.7 if gray is not None else .85):
                 break
             if not self._contrast_shape(seed, hsv, gray, foliage, paired=paired):
@@ -1029,10 +1097,14 @@ class LocalInstanceSegmenter:
                 major = max(cv2.minAreaRect(cv2.findNonZero(seed['mask']))[1])
                 near_edge = min(x, y, width-x-w, height-y-h) < max(4, .02 * major)
             votes = {}
+            partner = None
             for index, p, other_area in evidence:
                 common = intersection(seed, p)
                 if common >= (.65 if paired else .70) * (area + other_area - common):
                     votes[index] = max(votes.get(index, 0.), p['score'])
+                    if (views[index][2] != views[origin][2]
+                            and (partner is None or p['score'] > partner['score'])):
+                        partner = p
             if paired:
                 # Each transformation votes once. Require support at both angles,
                 # including a matching pair for the same channel and resolution.
@@ -1064,6 +1136,8 @@ class LocalInstanceSegmenter:
                 body = contour_candidate(seed['mask'], seed['offset'], reason='local_contrast_recheck')
                 body.counted = True
                 body.count_reason = 'contrast_group_recheck'
+                if partner is not None:
+                    body._visible_pair = seed['source_mask'], partner['source_mask']
                 body.confidence = min(votes.values())
                 if review is None:
                     candidates.append(body)
@@ -1135,6 +1209,7 @@ class LocalInstanceSegmenter:
                     if common < .7 * (area + other_area - common):
                         continue
                     body = contour_candidate(seed['mask'], seed['offset'], reason='dense_group_recheck')
+                    body._visible_pair = seed, other
                     body.counted = True
                     body.count_reason = body.reason
                     body.confidence = min(seed['score'], other['score'])
@@ -1275,13 +1350,14 @@ class LocalInstanceSegmenter:
                 union = area + np.count_nonzero(other['mask']) - common
                 if common < .8 * union:
                     continue
-                # Agreement supports a headcount only. The two masks can
+                # Agreement cannot establish full length. The two masks can
                 # disagree on the endpoints even with high overlap.
                 candidate = contour_candidate(mask, (x, y), reason='rotated_body_recheck')
                 candidate.confidence = min(seed['score'], other['score'])
                 candidate.counted = True
                 candidate.count_reason = candidate.reason
                 if review is None:
+                    candidate._visible_pair = seed, other
                     added.append(candidate)
                     protected.append((candidate, seed))
                 else:
@@ -1537,6 +1613,7 @@ class LocalInstanceSegmenter:
         contrast_matches, contrast_calls = self.recheck_contrast_group(view, candidates)
         views += contrast_calls
         crowded_holds = hold_crowded_lengths(candidates)
+        confirmed_segments = measure_confirmed_segments(candidates)
         for c in candidates:
             c.contour=c.contour+np.asarray(offset)
             if c.path is not None:c.path=c.path+np.asarray(offset)
@@ -1562,6 +1639,7 @@ class LocalInstanceSegmenter:
                         'dark_group_matches':len(supplement),'dark_group_views':supplement_views,
                         'contrast_group_matches':contrast_matches,'contrast_group_views':contrast_calls,
                         'crowded_length_holds':crowded_holds,
+                        'confirmed_visible_segments':confirmed_segments,
                         'possible_flat_backgrounds':flat_holds,'possible_feed_fragments':feed_holds,'possible_coin_rims':rim_holds,'dark_recheck_views':dark_views,'dark_recheck_matches':len(dark),
                         'tile_edge_review_regions':len(edge_reviews)-confirmed,
                         'tile_edge_recheck_views':checked,'tile_edge_recheck_matches':confirmed,

@@ -1096,6 +1096,11 @@ class App:
                 if not c.counted:continue
                 label=f'{c.instance_id:02d}' if c.instance_id is not None else '—'
                 dimensions=dimension_text(c,self.ppmm)
+                if c.visible_note == 'two_view_visible_segment_overlap_excluded' and c.visible_length_px is not None:
+                    dimensions = f'{c.visible_length_px:.1f} px'
+                    length_cm = dimension_record(c, self.ppmm)['visible_segment_length_cm']
+                    if length_cm is not None:
+                        dimensions = f'{10 * length_cm:.3g} mm | ' + dimensions
                 detail=(f'全長 {dimensions}' if c.length_px is not None else
                         f'可視部 {dimensions}（全長不明）' if c.visible_length_px is not None else
                         '全長保留：'+reasons.get(c.reason,c.reason))

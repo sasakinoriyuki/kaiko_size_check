@@ -197,6 +197,7 @@ def run(channel):
                     fixture_code = (
                         "import sys, unittest; sys.path[:0] = sys.argv[1:3];"
                         "suite = unittest.defaultTestLoader.loadTestsFromNames(["
+                        "'test_visible_measurement.ConfirmedSegmentTests',"
                         "'test_instance_detector.ContrastGroupTests."
                         "test_complementary_angles_add_one_count_only_and_keep_existing_masks',"
                         "'test_instance_detector.ContrastGroupTests."
@@ -208,7 +209,7 @@ def run(channel):
                         "'test_instance_detector.InstanceTests."
                         "test_tile_review_confirmation_requires_two_views_and_holds_length']);"
                         "result = unittest.TextTestRunner(verbosity=2).run(suite);"
-                        "raise SystemExit(not result.wasSuccessful() or result.testsRun != 5)"
+                        "raise SystemExit(not result.wasSuccessful() or result.testsRun != 9)"
                     )
                     subprocess.run([str(interpreter),'-I','-X','utf8','-c',fixture_code,
                                     str(staged/'_internal'),str(SOURCE)],

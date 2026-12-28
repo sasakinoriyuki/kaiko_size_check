@@ -80,3 +80,70 @@ class VisibleLengthTests(unittest.TestCase):
    original=path.read_bytes();app.publish_candidates('auto_instance_estimate',force_record=True)
    self.assertTrue(path.read_bytes().startswith(original))
    self.assertIn('可視部 1',app.result.get())
+
+
+class ConfirmedSegmentTests(unittest.TestCase):
+    def pair(self, offset=35):
+        from instance_geometry import contour_candidate
+        first = proposal([(10, 20), (210, 20)], 14, (42, 230), (10, 80))
+        second = dict(first, offset=(offset, 80))
+        c = contour_candidate(first['mask'], first['offset'], 'dense_group_recheck')
+        c._visible_pair = (first, second)
+        c.counted = True
+        return c
+
+    def test_only_common_pixels(self):
+        from instance_detector import measure_confirmed_segments
+        c = self.pair()
+        self.assertEqual(measure_confirmed_segments([c]), 1)
+        self.assertIsNone(c.length_px)
+        self.assertIsNone(c.width_px)
+        self.assertGreater(c.visible_length_px, 155)
+        self.assertLess(c.visible_length_px, 200)
+        self.assertGreaterEqual(c.visible_path[:, 0].min(), 37.5)
+        self.assertLessEqual(c.visible_path[:, 0].max(), 227.5)
+        self.assertEqual(measure_confirmed_segments([c]), 0)
+
+    def test_neighbor_is_not_bridged(self):
+        from instance_detector import measure_confirmed_segments
+        from instance_geometry import contour_candidate
+        c = self.pair(10)
+        neighbor = contour_candidate(np.ones((65, 18), np.uint8), (165, 65))
+        neighbor.counted = True
+        self.assertEqual(measure_confirmed_segments([c, neighbor]), 1)
+        self.assertLess(c.visible_path[:, 0].max(), 165)
+        self.assertLess(c.visible_length_px, 155)
+        self.assertGreater(c.visible_length_px, 120)
+
+    def test_disagreement_or_uncounted_stays_blank(self):
+        from instance_detector import measure_confirmed_segments
+        a, b = self.pair(135), self.pair(10)
+        b.counted = False
+        self.assertEqual(measure_confirmed_segments([a, b]), 0)
+        self.assertIsNone(a.visible_length_px)
+        self.assertIsNone(b.visible_length_px)
+
+    def test_display_and_csv_keep_partial_out_of_full_mean(self):
+        from instance_detector import measure_confirmed_segments
+        with tempfile.TemporaryDirectory() as folder:
+            c = self.pair()
+            measure_confirmed_segments([c])
+            assign_instance_ids([c])
+            app = headless_app(folder)
+            app.paused = True
+            app.candidates = [c]
+            items = []
+            app.items.insert = lambda _, text: items.append(text)
+            app.ppmm = 10
+            app.publish_candidates('auto_instance_estimate', force_record=True)
+            self.assertIn('全長不明', items[-1])
+            self.assertIn('mm', items[-1])
+            self.assertIn('全長平均 --', app.result.get())
+            with (Path(folder) / 'individual_sizes.csv').open(encoding='utf-8-sig') as f:
+                row = next(csv.DictReader(f))
+            self.assertEqual(row['full_length'], '')
+            self.assertAlmostEqual(float(row['visible_segment_length']), c.visible_length_px/10, places=2)
+            app.ppmm = None
+            app.publish_candidates('auto_instance_estimate')
+            self.assertNotIn('mm', items[-1])
+            self.assertIn('px', items[-1])
