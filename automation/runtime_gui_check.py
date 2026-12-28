@@ -34,13 +34,14 @@ def run(installed_root,expected_version,rounds=3,coin_trial=False):
     try:
         app=App(root);assert expected_version in root.title()
         if hasattr(app, 'compact_toolbar'):
+            root.update()
             original = root.geometry()
             for geometry in ('800x560', '1280x650'):
                 root.geometry(geometry)
-                root.update_idletasks()
+                root.update()
                 buttons = app.compact_toolbar.winfo_children()
                 assert len(buttons) == 5
-                assert all(b.winfo_ismapped() and b.winfo_width() >= b.winfo_reqwidth() for b in buttons)
+                assert all(b.winfo_ismapped() and b.winfo_width() >= b.winfo_reqwidth() for b in buttons), [(b.cget("text"), b.winfo_ismapped(), b.winfo_width(), b.winfo_reqwidth()) for b in buttons]
                 assert app.canvas.winfo_width() >= 420 and app.canvas.winfo_height() >= 350
                 assert app.items.winfo_ismapped() and app.items.winfo_height() > 60
             root.geometry(original)
