@@ -153,6 +153,18 @@ def measure_confirmed_segments(candidates):
                 continue
             component = labels == label
             part = measure_mask(component, (x, y))
+            # A jagged perimeter can leave a tiny loop in the skeleton.
+            # Retry inside the shared pixels only, without filling gaps.
+            if part is not None and part.reason == 'loop' and c.reason == 'dense_group_recheck':
+                for radius in (1, 2, 3):
+                    inner = cv2.erode(component.astype(np.uint8), np.ones((3,3), np.uint8),
+                                      iterations=radius, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+                    if inner.sum() < .65 * component.sum():
+                        break
+                    retry = measure_mask(inner, (x, y))
+                    if retry is not None and retry.length_px is not None:
+                        part = retry
+                        break
             if part is None or part.length_px is None:
                 continue
             for path in _visible_runs(part.path, (x, y), ~component):
@@ -1148,6 +1160,95 @@ class LocalInstanceSegmenter:
                 found += 1
         return found
 
+    def recover_dense_consensus(self, view, candidates, context):
+        """Recover crowded bodies by independent scale and orientation votes."""
+        counted = [c for c in candidates if c.counted]
+        height, width = view.shape[:2]
+        short = min(height, width)
+        # In badly occluded groups, several views can repeat the same merged mask.
+        if len(counted) < 12 or sum(c.length_px is not None for c in counted)*2 < len(counted):
+            return 0, 0
+        typical = np.median([max(cv2.boundingRect(c.contour)[2:]) for c in counted])
+        if typical < .12 * short:
+            return 0, 0
+        regions = [(c, contour_region(c)) for c in candidates]
+        votes = []
+        modes = [(512, 0), (640, 0), (416, 2), (512, 2), (768, 1), (960, 1), (416, 1), (960, 0)]
+        # Retain letterbox context for a second alignment of the detector grid.
+        passes = [(view, size, turn) for size,turn in modes]
+        if context.shape != view.shape:
+            passes = [(context if (size,turn) in ((416,2),(768,1)) else view,size,turn)
+                      for size,turn in modes]
+            passes.append((context,960,1))
+        for source, size, turn in passes:
+            height, width = source.shape[:2]
+            image = np.ascontiguousarray(np.rot90(source, -turn))
+            for pred in self.predict(image, size, .35):
+                left, top, right, bottom = pred['box']
+                x, y = [(left, top), (top, height-right), (width-right, height-bottom)][turn]
+                mask = np.ascontiguousarray(np.rot90(pred['mask'], turn))
+                h, w = mask.shape
+                if y+h > view.shape[0] or x+w > view.shape[1]:
+                    continue
+                area = np.count_nonzero(mask)
+                if not (.5*typical <= max(w,h) <= 1.65*typical and area > 0):
+                    continue
+                thickness = area / max(w,h)
+                if not .013*short <= thickness <= .42*max(w,h):
+                    continue
+                minor, major = sorted(cv2.minAreaRect(cv2.findNonZero(mask.astype(np.uint8)))[1])
+                if minor < .012*short or major < 2.5*minor:
+                    continue
+                p = dict(mask=mask, offset=(x,y), score=pred['score'])
+                if any(intersection(p,r) > .20*min(area,np.count_nonzero(r['mask']))
+                       for c,r in regions if c.counted or c.reason != 'low_confidence'):
+                    continue
+                colors = cv2.cvtColor(view[y:y+h,x:x+w], cv2.COLOR_BGR2HSV)[mask>0]
+                if np.median(colors[:,1]) > 60 or np.median(colors[:,2]) < 90:
+                    continue
+                votes.append((turn, size, p, area))
+
+        added = 0
+        for turn, size, seed, area in sorted(votes, key=lambda v:-v[2]['score']):
+            if seed['score'] < .55:
+                break
+            matches = []
+            for angle, scale, other, mass in votes:
+                common = intersection(seed, other)
+                if common >= .62*(area+mass-common):
+                    matches.append((angle,scale,other))
+            if len(set((a,b) for a,b,_ in matches)) < 3 or len({a for a,b,p in matches}) < 2:
+                continue
+            review = None
+            for c,r in regions:
+                common = intersection(seed,r)
+                mass = np.count_nonzero(r['mask'])
+                if common <= .20*min(area,mass):
+                    continue
+                if (c.counted or c.reason != 'low_confidence' or review is not None
+                        or common < .45*(area+mass-common)):
+                    break
+                review = c
+            else:
+                if sum(p['score'] >= .5 for _,_,p in matches) < 2:
+                    continue
+                body = contour_candidate(seed['mask'], seed['offset'], reason='dense_group_recheck')
+                def agreement(p):
+                    common = intersection(seed,p)
+                    return common / (area + np.count_nonzero(p['mask']) - common)
+                body._visible_pair = seed, max((p for a,b,p in matches if a != turn), key=agreement)
+                body.counted = True
+                body.count_reason = body.reason
+                body.confidence = seed['score']
+                if review is not None:
+                    candidates[next(i for i,c in enumerate(candidates) if c is review)] = body
+                    regions = [(c,r) for c,r in regions if c is not review]
+                else:
+                    candidates.append(body)
+                regions.append((body,seed))
+                added += 1
+        return added, len(passes)
+
     def recheck_dense_groups(self, view, candidates):
         """Compare wide views at different scales when many animals share a frame."""
         if sum(c.counted for c in candidates) < 5:
@@ -1612,6 +1713,10 @@ class LocalInstanceSegmenter:
         flat_holds = hold_flat_edge_regions(view, candidates)
         contrast_matches, contrast_calls = self.recheck_contrast_group(view, candidates)
         views += contrast_calls
+        ox, oy = offset
+        context = frame[oy:effective[3], ox:effective[2]]
+        recovered_dense, consensus_views = self.recover_dense_consensus(view, candidates, context)
+        views += consensus_views
         crowded_holds = hold_crowded_lengths(candidates)
         confirmed_segments = measure_confirmed_segments(candidates)
         for c in candidates:
@@ -1635,7 +1740,7 @@ class LocalInstanceSegmenter:
                         'contour_recheck_views':swap_views,'contour_replacements':swaps,
                         'edge_texture_views':edge_views,'edge_texture_matches':len(recovered),
                         'local_contrast_views':contrast_views,'local_contrast_matches':len(contrast),
-                        'dense_group_matches':dense, 'dense_group_views':dense_views,
+                        'dense_group_matches':dense+recovered_dense, 'dense_group_views':dense_views+consensus_views,
                         'dark_group_matches':len(supplement),'dark_group_views':supplement_views,
                         'contrast_group_matches':contrast_matches,'contrast_group_views':contrast_calls,
                         'crowded_length_holds':crowded_holds,
