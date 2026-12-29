@@ -306,6 +306,25 @@ def hold_feed_fragments(view, candidates, *, scaled_capture=False):
     return held
 
 
+def hold_dark_corners(view, candidates):
+    """Exclude very dark unmeasured corner fragments such as tray fasteners."""
+    height, width = view.shape[:2]
+    margin = .015 * min(height, width)
+    for c in candidates:
+        if not c.counted or c.reason != 'edge' or c.length_px is not None:
+            continue
+        region = contour_region(c)
+        x,y = region['offset']
+        h,w = region['mask'].shape
+        if max(min(x,width-x-w),min(y,height-y-h)) > margin:
+            continue
+        values = view[y:y+h,x:x+w].max(2)[region['mask'] > 0]
+        if values.size and np.percentile(values,90) < 110:
+            c.counted = False
+            c.count_reason = 'dark_corner'
+            c.visible_length_px = c.visible_path = c.visible_width_px = None
+
+
 def hold_flat_edge_regions(view, candidates):
     """Retain broad broken masks over a smooth pale border for manual review."""
     height, width = view.shape[:2]
@@ -1166,10 +1185,11 @@ class LocalInstanceSegmenter:
         height, width = view.shape[:2]
         short = min(height, width)
         # In badly occluded groups, several views can repeat the same merged mask.
-        if len(counted) < 12 or sum(c.length_px is not None for c in counted)*2 < len(counted):
+        crowded = sum(c.length_px is not None for c in counted)*2 < len(counted)
+        if len(counted) < 12:
             return 0, 0
         typical = np.median([max(cv2.boundingRect(c.contour)[2:]) for c in counted])
-        if typical < .12 * short:
+        if typical < (.08 if crowded else .12) * short:
             return 0, 0
         regions = [(c, contour_region(c)) for c in candidates]
         votes = []
@@ -1181,12 +1201,21 @@ class LocalInstanceSegmenter:
             passes = [(context if (size,turn) in ((416,2),(768,1)) else view,size,turn)
                       for size,turn in modes]
             passes.append((context,960,1))
+        if crowded:
+            # Recheck low-contrast larvae under local changes in illumination.
+            light = cv2.createCLAHE(clipLimit=2.,tileGridSize=(8,8)).apply(cv2.cvtColor(view,cv2.COLOR_BGR2GRAY))
+            enhanced = cv2.cvtColor(light,cv2.COLOR_GRAY2BGR)
+            base = 960 if typical < .14*short else 640
+            bright = np.clip((view.astype(np.float32)-110)*1.35+155,0,255).astype(np.uint8)
+            passes = [(src, size, turn) for src in (view, enhanced)
+                      for size,turn in ((base,0),(base,1),(base-128,2),(base-128,3))]
+            passes.extend((bright,base+96,turn) for turn in range(4))
         for source, size, turn in passes:
             height, width = source.shape[:2]
             image = np.ascontiguousarray(np.rot90(source, -turn))
             for pred in self.predict(image, size, .35):
                 left, top, right, bottom = pred['box']
-                x, y = [(left, top), (top, height-right), (width-right, height-bottom)][turn]
+                x, y = [(left, top), (top, height-right), (width-right, height-bottom), (width-bottom,left)][turn]
                 mask = np.ascontiguousarray(np.rot90(pred['mask'], turn))
                 h, w = mask.shape
                 if y+h > view.shape[0] or x+w > view.shape[1]:
@@ -1213,6 +1242,10 @@ class LocalInstanceSegmenter:
 
         added = 0
         for turn, size, seed, area in sorted(votes, key=lambda v:-v[2]['score']):
+            x,y = seed['offset']
+            h,w = seed['mask'].shape
+            if crowded and max(min(x,view.shape[1]-x-w),min(y,view.shape[0]-y-h)) < .02*short:
+                continue
             if seed['score'] < .55:
                 break
             matches = []
@@ -1220,7 +1253,7 @@ class LocalInstanceSegmenter:
                 common = intersection(seed, other)
                 if common >= .62*(area+mass-common):
                     matches.append((angle,scale,other))
-            if len(set((a,b) for a,b,_ in matches)) < 3 or len({a for a,b,p in matches}) < 2:
+            if len(set((a,b) for a,b,_ in matches)) < (2 if crowded else 3) or len({a for a,b,p in matches}) < 2:
                 continue
             review = None
             for c,r in regions:
@@ -1240,8 +1273,8 @@ class LocalInstanceSegmenter:
                     common = intersection(seed,p)
                     return common / (area + np.count_nonzero(p['mask']) - common)
                 body._visible_pair = seed, max((p for a,b,p in matches if a != turn), key=agreement)
-                body.counted = True
-                body.count_reason = body.reason
+                body.counted = not crowded
+                body.count_reason = 'crowded_review' if crowded else body.reason
                 body.confidence = seed['score']
                 if review is not None:
                     candidates[next(i for i,c in enumerate(candidates) if c is review)] = body
@@ -1249,7 +1282,7 @@ class LocalInstanceSegmenter:
                 else:
                     candidates.append(body)
                 regions.append((body,seed))
-                added += 1
+                added += int(body.counted)
         # Reuse independent detections even when the original length is
         # vetoed later for contact with another animal. Never restore a full length.
         for c, region in regions:
@@ -1267,6 +1300,8 @@ class LocalInstanceSegmenter:
                 c._visible_pair = best[0][1], best[1][1]
         # Weak rim detections are review-only. Two different views must
         # agree even for review, and a counted mask always has priority.
+        if crowded:
+            return added, len(passes)
         edge_views = self.edge_review(view, candidates, regions, typical)
         self.review_occlusions(view, candidates, typical)
         return added, len(passes) + edge_views
@@ -1850,6 +1885,7 @@ class LocalInstanceSegmenter:
         dense, dense_views = (0, 0) if small else self.recheck_dense_groups(view, candidates)
         views += dense_views + supplement_views
         views += checked + dark_views + contrast_views + swap_views + extra_rotations + group_views
+        hold_dark_corners(view, candidates)
         flat_holds = hold_flat_edge_regions(view, candidates)
         contrast_matches, contrast_calls = self.recheck_contrast_group(view, candidates)
         views += contrast_calls

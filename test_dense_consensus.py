@@ -63,3 +63,30 @@ class DenseConsensusTest(unittest.TestCase):
         self.assertIsNone(group[-1].visible_length_px)
         self.assertEqual(check(view,[],220),0)
         self.assertEqual(check(np.full_like(view,180),[bar],220),0)
+
+    def test_dark_corner_veto_is_local(self):
+        from instance_detector import hold_dark_corners
+        frame = np.full((500,500,3),75,np.uint8)
+        frame[:100,:100] = 190
+        bodies = [contour_candidate(np.ones((60,20),np.uint8),xy,reason='edge')
+                  for xy in [(480,440),(0,0),(0,220),(220,440)]]
+        for c in bodies:
+            c.counted = True
+        hold_dark_corners(frame,bodies)
+        self.assertEqual([b.counted for b in bodies],[False,True,True,True])
+
+    def test_crowded_views_only_suggest(self):
+        frame = np.full((400,400,3),150,np.uint8)
+        bodies = [contour_candidate(np.ones((10,80),np.uint8),(30,15*i))
+                  for i in range(12)]
+        for c in bodies:
+            c.counted = True
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        predictions = iter([[dict(mask=np.ones((12,80),np.uint8),box=(30,220,110,232),score=.9)],
+                            [dict(mask=np.ones((80,12),np.uint8),box=(168,30,180,110),score=.8)]])
+        engine.predict = lambda *args: next(predictions,[])
+        engine.recover_dense_consensus(frame,bodies,frame)
+        self.assertEqual(len(bodies),13)
+        self.assertEqual(bodies[-1].count_reason,'crowded_review')
+        self.assertFalse(bodies[-1].counted)
+        self.assertIsNone(bodies[-1].length_px)

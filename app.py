@@ -1246,7 +1246,7 @@ class App:
         for c in shown:
             instance_mode=self.selected_ai_engine()=='instance' and getattr(self,'ai_mode','off')!='off'
             if instance_mode and not c.counted:
-                if getattr(c, 'count_reason', '') in ('edge_review', 'occlusion_review'):
+                if getattr(c, 'count_reason', '') in ('edge_review', 'occlusion_review', 'crowded_review'):
                     if getattr(c, 'review_piece', None) is not None:
                         cv2.drawContours(frame, [c.review_piece], -1, (255,210,255), 2)
                     x,y = c.contour.reshape(-1,2).mean(0).astype(int)
