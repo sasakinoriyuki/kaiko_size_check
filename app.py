@@ -426,6 +426,7 @@ class App:
 
     def stop_capture(self):
         if hasattr(self,"camera_panel") and str(self.camera_tab) in self.camera_panel.tabs():
+            self.camera_panel.select(0)
             self.camera_panel.forget(self.camera_tab)
             self.camera_preview()
         if self.capture:

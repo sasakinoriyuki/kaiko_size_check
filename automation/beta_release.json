@@ -1,7 +1,7 @@
 {
   "files": {
     "ai_measurement.py": "60c50b5553e80edb0b6d8aca756af93fbd3fad82583d2fb89ee67245aa7c5ab9",
-    "app.py": "5759e12afdb4195779ab932802fa4bf0326cac8cd63f982baa916bc7830fc71c",
+    "app.py": "b8733f3dcdc4f926ec3bb8fb5ec87002eaee8a4121a79e77478895bdbbf5e51e",
     "beta_updates.py": "20a9270db72c14a8d7cf7cbc86d8be068662fb037356b529f6d2e2bf67e95056",
     "coin_scale.py": "e4c380b35e26eb1fbd5f9b663716d2df85fdee3a7242968ca18fb5808e2b37c4",
     "improvement_review.py": "0de9bd007b78a7a1ac13ef29d80194d8ee6f552999065daa36d4a4dc49d91ff1",
@@ -11,7 +11,7 @@
     "review_detector_training.py": "7df2cfcb56e4e2e773b93d35d13bc82d4cffb37d3c5ca48ced5a3c02a2d8d2b2",
     "review_learning.py": "5b33d24e6b42e3ef18e772f36794fe8029de0ad5ececfb1979707209334cc21e"
   },
-  "release_sequence": 38,
+  "release_sequence": 39,
   "schema": 1,
-  "version": "v14-beta.15"
+  "version": "v14-beta.16"
 }

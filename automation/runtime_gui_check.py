@@ -65,6 +65,7 @@ def run(installed_root,expected_version,rounds=3,coin_trial=False):
                 assert app.live_photo is not None and app.frame is None
                 app.stop_capture()
                 assert app.live_photo is None and str(app.camera_tab) not in app.camera_panel.tabs()
+                assert app.camera_panel.index("current") == 0
                 capture.return_value.close.assert_called_once()
         if hasattr(app, 'compact_toolbar'):
             root.update()
