@@ -33,6 +33,25 @@ def run(installed_root,expected_version,rounds=3,coin_trial=False):
     baseline={};results=[]
     try:
         app=App(root);assert expected_version in root.title()
+        if hasattr(app, 'show_uncertain') and hasattr(app, 'camera_tab'):
+            root.update()
+            with patch.object(app,'selected_ai_engine',return_value='instance'), patch.object(app,'ai_mode','single'), patch.object(app,'candidates',[]):
+                assert not app.show_uncertain.get()
+                app.render()
+                base = app.photo
+                from PIL.ImageTk import getimage
+                clean = getimage(base).tobytes()
+                outline = np.int32([[[10,10]],[[90,10]],[[70,70]]])
+                for reason in ('crowded_review','edge_review','occlusion_review'):
+                    app.candidates[:] = [SimpleNamespace(counted=False,count_reason=reason,contour=outline,review_piece=outline)]
+                    app.render()
+                    assert getimage(app.photo).tobytes() == clean
+                    app.show_uncertain.set(True)
+                    app.render()
+                    assert getimage(app.photo).tobytes() != clean
+                    app.show_uncertain.set(False)
+                app.render()
+                assert getimage(app.photo).tobytes() == clean
         if hasattr(app, "resolution"):
             from app import open_camera_stream
             from unittest.mock import MagicMock

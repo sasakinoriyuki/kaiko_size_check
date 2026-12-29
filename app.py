@@ -203,7 +203,7 @@ class App:
         self.known = tk.StringVar(value="10")
         self.save_directory = tk.StringVar(value=str(self.data.resolve()))
         self.show_mask = tk.BooleanVar()
-        self.show_uncertain = tk.BooleanVar()
+        self.show_uncertain = tk.BooleanVar(value=False)
         for title, action in (("画像／録画を開く", self.open_file),
                               ("カメラ接続", self.open_camera),
                               ("一時停止／再生", self.toggle_pause),
@@ -290,7 +290,7 @@ class App:
                                   values=(["自動計測（1〜5齢）", "自作モデル（試験）", "自作輪郭（比較）", "自作輪郭（以前のv6）", "色と形（試験）"] + ([] if os.environ.get("KAIKO_ONE_CLICK") == "1" else ["MobileSAM（従来）"])), state="readonly", width=24)
         engine_menu.pack(anchor="w")
         engine_menu.bind("<<ComboboxSelected>>", self.change_ai_engine)
-        ttk.Checkbutton(engines, text="要確認の候補も表示", variable=self.show_uncertain,
+        ttk.Checkbutton(engines, text="要確認の候補（？・灰色）を表示", variable=self.show_uncertain,
                         command=self.render).pack(anchor="w", pady=8)
         ttk.Label(engines, text="保存先").pack(anchor="w")
         ttk.Entry(engines, textvariable=self.save_directory, state="readonly", width=32).pack(fill="x")
@@ -1284,6 +1284,9 @@ class App:
         for c in shown:
             instance_mode=self.selected_ai_engine()=='instance' and getattr(self,'ai_mode','off')!='off'
             if instance_mode and not c.counted:
+                option = getattr(self, 'show_uncertain', None)
+                if option is None or not option.get():
+                    continue
                 if getattr(c, 'count_reason', '') in ('edge_review', 'occlusion_review', 'crowded_review'):
                     if getattr(c, 'review_piece', None) is not None:
                         cv2.drawContours(frame, [c.review_piece], -1, (255,210,255), 2)
@@ -1293,8 +1296,6 @@ class App:
                         cv2.putText(frame, "?", (int(x),int(y)), cv2.FONT_HERSHEY_SIMPLEX,
                                     .8, ink, thickness)
                     continue
-                option=getattr(self,'show_uncertain',None)
-                if option is None or not option.get():continue
             color = ((230, 180, 30) if c.reason.startswith("semantic_preview") else
                      ((80, 220, 100) if c.length_px is not None else (0, 165, 255)))
             if instance_mode and not c.counted:color=(140,140,140)
