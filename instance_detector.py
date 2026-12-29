@@ -1891,9 +1891,19 @@ class LocalInstanceSegmenter:
         views += contrast_calls
         ox, oy = offset
         context = frame[oy:effective[3], ox:effective[2]]
+        def needs_review():
+            counted = [c for c in candidates if c.counted]
+            return len(counted) >= 12 and 2*sum(c.length_px is not None for c in counted) < len(counted)
+
+        initial_review = needs_review()
         recovered_dense, consensus_views = self.recover_dense_consensus(view, candidates, context)
         views += consensus_views
         crowded_holds = hold_crowded_lengths(candidates)
+        # Newly found neighbours can invalidate lengths and expose crowding.
+        if not initial_review and needs_review():
+            _, more_views = self.recover_dense_consensus(view, candidates, context)
+            consensus_views += more_views
+            views += more_views
         confirmed_segments = measure_confirmed_segments(candidates)
         for c in candidates:
             if getattr(c, "review_piece", None) is not None:
