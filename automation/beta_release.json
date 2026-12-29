@@ -6,12 +6,12 @@
     "coin_scale.py": "e4c380b35e26eb1fbd5f9b663716d2df85fdee3a7242968ca18fb5808e2b37c4",
     "improvement_review.py": "0de9bd007b78a7a1ac13ef29d80194d8ee6f552999065daa36d4a4dc49d91ff1",
     "improvement_ui.py": "18b5060497e49427c8bf79e96f2c0911d419a56dbd72af139a10f37f2460301e",
-    "instance_detector.py": "7427c9ee76d26a8e478a4622c7dcb938a1ae1e8d2039552553e8da13a34afdae",
+    "instance_detector.py": "ad7f72a4d4c10152f53e4438b67997883e91b8eb281f2f72324c91c4c5189511",
     "review_detector_evaluation.py": "e71ac20e81c362d7cb8236aae37011900adcf5ed2df6a45a949166f6a5c061fe",
     "review_detector_training.py": "7df2cfcb56e4e2e773b93d35d13bc82d4cffb37d3c5ca48ced5a3c02a2d8d2b2",
     "review_learning.py": "5b33d24e6b42e3ef18e772f36794fe8029de0ad5ececfb1979707209334cc21e"
   },
-  "release_sequence": 40,
+  "release_sequence": 41,
   "schema": 1,
-  "version": "v14-beta.17"
+  "version": "v14-beta.18"
 }

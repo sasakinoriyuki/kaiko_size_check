@@ -230,6 +230,54 @@ def measure_confirmed_segments(candidates):
     return found
 
 
+def supported_crowded_body(view, contour, matches):
+    """Check both flanks in the original pixels before counting a crowded mask."""
+    (cx, cy), (width, height), angle = cv2.minAreaRect(contour.astype(np.float32))
+    if width < height:
+        angle += 90
+        width, height = height, width
+    if height < 6 or not 2.5 * height <= width <= 7 * height:
+        return False
+    x, y, w, h = cv2.boundingRect(contour)
+    if min(x, y, view.shape[1]-x-w, view.shape[0]-y-h) < .25 * height:
+        return False
+    turns = {turn for turn, _, _ in matches}
+    scales = {size for _, size, _ in matches}
+    views = {(turn, size) for turn, size, _ in matches}
+    strong = len(turns) >= 3 and len(scales) >= 3 and len(views) >= 5
+    if len(turns) < 2 or (not strong and width < 4 * height):
+        return False
+
+    # Rotate just the local patch. Sample outside each side at a fraction
+    # of the body's width, ignoring empty columns and narrow protrusions.
+    matrix = cv2.getRotationMatrix2D((cx, cy), angle, 1)
+    matrix[:, 2] += [width/2-cx, height-cy]
+    patch = cv2.warpAffine(view, matrix, (int(width), int(2*height)),
+                           borderMode=cv2.BORDER_REPLICATE)
+    outline = cv2.transform(contour.astype(np.float32), matrix).astype(np.int32)
+    mask = cv2.fillPoly(np.zeros(patch.shape[:2], np.uint8), [outline], 1)
+    valid = mask.sum(axis=0) > .35 * height
+    if not valid.any():
+        return False
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)[mask > 0]
+    # Limit recovery to dim bodies. Bright gaps between neighbours can
+    # also have two strong edges and recurring segmentation votes.
+    if np.median(hsv[:, 2]) > 120:
+        return False
+    if np.median(hsv[:, 1]) > (32 if strong else 18) or np.std(hsv[:, 2]) < 8:
+        return False
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.int16)
+    top = mask.argmax(axis=0)
+    bottom = len(mask)-1-mask[::-1].argmax(axis=0)
+    cols = np.arange(len(top))
+    margin = max(2, int(.25 * height))
+    middle = gray[(top+bottom)//2, cols]
+    above = gray[np.maximum(top-margin, 0), cols]
+    below = gray[np.minimum(bottom+margin, len(mask)-1), cols]
+    supported = valid & (abs(above-middle) > 12) & (abs(below-middle) > 12)
+    return bool(supported.mean() >= (.40 if strong else .55))
+
+
 def hold_crowded_lengths(candidates):
     """Keep the count when a body overlaps one neighbour and ends beside another."""
     counted = [c for c in candidates if c.counted]
@@ -1410,8 +1458,14 @@ class LocalInstanceSegmenter:
                     common = intersection(seed,p)
                     return common / (area + np.count_nonzero(p['mask']) - common)
                 body._visible_pair = seed, max((p for a,b,p in matches if a != turn), key=agreement)
-                body.counted = not crowded
-                body.count_reason = 'crowded_review' if crowded else body.reason
+                body.counted = not crowded or (
+                    max(w, h) >= .8 * typical and supported_crowded_body(view, body.contour, matches)
+                )
+                body.count_reason = body.reason if body.counted else 'crowded_review'
+                if crowded and body.counted:
+                    # The flanks confirm presence only, never a path through a crossing.
+                    body.count_reason = 'crowded_count_only'
+                    del body._visible_pair
                 body.confidence = seed['score']
                 if review is not None:
                     for duplicate in duplicates:
@@ -1426,7 +1480,7 @@ class LocalInstanceSegmenter:
         # Reuse independent detections even when the original length is
         # vetoed later for contact with another animal. Never restore a full length.
         for c, region in regions:
-            if not c.counted or c.visible_length_px is not None:
+            if not c.counted or c.visible_length_px is not None or c.count_reason == 'crowded_count_only':
                 continue
             area = np.count_nonzero(region['mask'])
             support = {}
@@ -2065,7 +2119,10 @@ class LocalInstanceSegmenter:
         crowded_holds = hold_crowded_lengths(candidates)
         # Newly found neighbours can invalidate lengths and expose crowding.
         if not initial_review and needs_review():
-            _, more_views = self.recover_dense_consensus(view, candidates, context)
+            more_bodies, more_views = self.recover_dense_consensus(view, candidates, context)
+            recovered_dense += more_bodies
+            if more_bodies:
+                crowded_holds += hold_crowded_lengths(candidates)
             consensus_views += more_views
             views += more_views
         confirmed_segments = measure_confirmed_segments(candidates)

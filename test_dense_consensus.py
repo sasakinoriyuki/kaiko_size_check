@@ -91,6 +91,45 @@ class DenseConsensusTest(unittest.TestCase):
         self.assertFalse(bodies[-1].counted)
         self.assertIsNone(bodies[-1].length_px)
 
+    def test_dim_crowded_body_requires_both_flanks_and_never_gets_length(self):
+        frame = np.full((400,400,3),150,np.uint8)
+        frame[220:236,30:110] = np.tile([80, 110],40)[None,:,None]
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        def run():
+            bodies = [contour_candidate(np.ones((10,80),np.uint8),(30,15*i))
+                      for i in range(12)]
+            for c in bodies:
+                c.counted = True
+            predictions = iter([[dict(mask=np.ones((16,80),np.uint8),box=(30,220,110,236),score=.9)],
+                                [dict(mask=np.ones((80,16),np.uint8),box=(164,30,180,110),score=.8)]])
+            engine.predict = lambda *args: next(predictions,[])
+            added, _ = engine.recover_dense_consensus(frame,bodies,frame)
+            measure_confirmed_segments(bodies)
+            return added, bodies[-1]
+        added, body = run()
+        self.assertEqual(added,1)
+        self.assertTrue(body.counted)
+        self.assertEqual(body.count_reason,'crowded_count_only')
+        self.assertIsNone(body.length_px)
+        self.assertIsNone(body.visible_length_px)
+        frame[236:250,30:110] = frame[220,30:110]
+        self.assertEqual(run()[0],0)
+        frame[236:250] = 150
+        frame[220:236,30:110] = (30,60,110)
+        self.assertEqual(run()[0],0)
+
+    def test_bent_dim_body_needs_distinct_scales_and_angles(self):
+        from instance_detector import supported_crowded_body
+        frame = np.full((240,240,3),165,np.uint8)
+        frame[60:150,100:130] = np.tile([80,110],45)[:,None,None]
+        contour = contour_candidate(np.ones((90,30),np.uint8),(100,60)).contour
+        votes = [(0,640,{}),(1,640,{}),(2,512,{}),(3,512,{})]
+        self.assertFalse(supported_crowded_body(frame,contour,votes*3))
+        votes.append((0,736,{}))
+        self.assertTrue(supported_crowded_body(frame,contour,votes))
+        frame[60:150,100:130] += 60
+        self.assertFalse(supported_crowded_body(frame,contour,votes))
+
     def test_partial_length_cannot_jump_to_another_island(self):
         from instance_detector import estimate_inside_contours
         mask = np.zeros((60,140),np.uint8)
