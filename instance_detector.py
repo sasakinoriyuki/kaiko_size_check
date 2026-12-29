@@ -116,6 +116,48 @@ def _pixels_in_region(source, region):
     return result
 
 
+def estimate_inside_contours(proposals, candidates):
+    """A disconnected detector mask may include a different animal."""
+    from visible_measurement import _visible_runs
+    from measurement import polyline_length
+
+    aligned = []
+    for p,c in zip(proposals, candidates, strict=True):
+        mask = _pixels_in_region(contour_region(c), p) & (p['mask'] > 0)
+        aligned.append(dict(offset=p['offset'], mask=mask))
+    estimate_visible_segments(aligned, candidates)
+    for p,c in zip(aligned,candidates):
+        if (c.counted and c.reason == 'fragmented' and c.length_px is None
+                and c.visible_path is None):
+            # Remove narrow spurs only inside the retained island.
+            clean = p['mask'].copy()
+            for other,neighbor in zip(aligned,candidates):
+                if neighbor is not c and neighbor.counted and intersection(p,other):
+                    clean &= ~_pixels_in_region(other,p)
+            for radius in (1,2,3):
+                inner = cv2.erode(clean.astype(np.uint8),np.ones((3,3),np.uint8),
+                                  iterations=radius,borderType=cv2.BORDER_CONSTANT,borderValue=0)
+                if inner.sum() < .65*p['mask'].sum():
+                    break
+                piece = measure_mask(inner,p['offset'])
+                if piece is not None and piece.length_px is not None:
+                    runs = _visible_runs(piece.path,p['offset'],~clean)
+                    if runs:
+                        c.visible_path = max(runs,key=polyline_length)
+                        c.visible_note = 'longest_visible_segment_overlap_excluded'
+                        break
+        if c.visible_path is None:
+            continue
+        # Quantisation repair in skeleton extraction may span a gap.
+        runs = _visible_runs(c.visible_path,p['offset'],~p['mask'])
+        if not runs:
+            c.visible_path = c.visible_length_px = None
+            c.visible_note = ''
+        else:
+            c.visible_path = max(runs,key=polyline_length)
+            c.visible_length_px = polyline_length(c.visible_path)
+
+
 def measure_confirmed_segments(candidates):
     """Report one visible segment inside both detections, never a full size."""
     from visible_measurement import _visible_runs
@@ -1210,6 +1252,9 @@ class LocalInstanceSegmenter:
             passes = [(src, size, turn) for src in (view, enhanced)
                       for size,turn in ((base,0),(base,1),(base-128,2),(base-128,3))]
             passes.extend((bright,base+96,turn) for turn in range(4))
+            if typical >= .14*short:
+                passes.extend((view,size,turn) for size,turn in
+                              ((416,1),(416,3),(640,2),(768,2),(416,0)))
         for source, size, turn in passes:
             height, width = source.shape[:2]
             image = np.ascontiguousarray(np.rot90(source, -turn))
@@ -1227,7 +1272,7 @@ class LocalInstanceSegmenter:
                 if not .013*short <= thickness <= .42*max(w,h):
                     continue
                 minor, major = sorted(cv2.minAreaRect(cv2.findNonZero(mask.astype(np.uint8)))[1])
-                if minor < .012*short or major < 2.5*minor:
+                if minor < .012*short or major < (1.85 if crowded else 2.5)*minor:
                     continue
                 p = dict(mask=mask, offset=(x,y), score=pred['score'])
                 if pred['score'] >= .7:
@@ -1236,7 +1281,7 @@ class LocalInstanceSegmenter:
                        for c,r in regions if c.counted or c.reason != 'low_confidence'):
                     continue
                 colors = cv2.cvtColor(view[y:y+h,x:x+w], cv2.COLOR_BGR2HSV)[mask>0]
-                if np.median(colors[:,1]) > 60 or np.median(colors[:,2]) < 90:
+                if np.median(colors[:,1]) > 60 or np.median(colors[:,2]) < (60 if crowded else 90):
                     continue
                 votes.append((turn, size, p, area))
 
@@ -1251,7 +1296,7 @@ class LocalInstanceSegmenter:
             matches = []
             for angle, scale, other, mass in votes:
                 common = intersection(seed, other)
-                if common >= .62*(area+mass-common):
+                if common >= (.52 if crowded else .62)*(area+mass-common):
                     matches.append((angle,scale,other))
             if len(set((a,b) for a,b,_ in matches)) < (2 if crowded else 3) or len({a for a,b,p in matches}) < 2:
                 continue
@@ -1262,11 +1307,11 @@ class LocalInstanceSegmenter:
                 if common <= .20*min(area,mass):
                     continue
                 if (c.counted or c.reason != 'low_confidence' or review is not None
-                        or common < .45*(area+mass-common)):
+                        or (common < .45*(area+mass-common) and not (crowded and common >= .85*mass and common >= .30*area and seed['score'] >= .75))):
                     break
                 review = c
             else:
-                if sum(p['score'] >= .5 for _,_,p in matches) < 2:
+                if sum(p['score'] >= (.36 if crowded else .5) for _,_,p in matches) < 2:
                     continue
                 body = contour_candidate(seed['mask'], seed['offset'], reason='dense_group_recheck')
                 def agreement(p):
@@ -1838,7 +1883,7 @@ class LocalInstanceSegmenter:
                 filtered=merge_views(proposals+extras,view.shape)
                 candidates=measure_proposals(filtered,view.shape,merged=True)
         rim_holds = hold_rim_fragments(view, candidates)
-        estimate_visible_segments(filtered,candidates)
+        estimate_inside_contours(filtered,candidates)
         populate_body_widths(candidates,view.shape)
         edge_reviews = review_clipped_tiles(view, clipped, filtered, side,
                                             scaled_capture=scaled_capture) if clipped else []

@@ -90,3 +90,15 @@ class DenseConsensusTest(unittest.TestCase):
         self.assertEqual(bodies[-1].count_reason,'crowded_review')
         self.assertFalse(bodies[-1].counted)
         self.assertIsNone(bodies[-1].length_px)
+
+    def test_partial_length_cannot_jump_to_another_island(self):
+        from instance_detector import estimate_inside_contours
+        mask = np.zeros((60,140),np.uint8)
+        mask[5:14,5:130] = 1
+        mask[32:48,20:100] = 1
+        body = contour_candidate(mask[32:48,20:100],(45,62))
+        body.counted = True
+        estimate_inside_contours([dict(offset=(25,30),mask=mask)],[body])
+        self.assertIsNotNone(body.visible_path)
+        self.assertTrue(np.all(body.visible_path[:,1] >= 62))
+        self.assertLess(body.visible_length_px,81)
