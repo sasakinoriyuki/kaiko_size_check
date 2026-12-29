@@ -562,6 +562,57 @@ def automatic_camera_roi(frame):
     return (0,0,w,h)
 
 
+def resized_mask(logits, width, height, left, top, right, bottom):
+    """Sample the box on the same half-pixel grid as a full linear resize."""
+    if (right-left)*(bottom-top) > width*height//8:
+        return cv2.resize(logits,(width,height))[top:bottom,left:right] > 0
+
+    def axis(start, stop, source, target):
+        pos = ((np.arange(start,stop)+.5)*(source/target)-.5).astype(np.float32)
+        np.clip(pos,0,source-1,out=pos)
+        lo = pos.astype(np.int32)
+        return lo, np.minimum(lo+1,source-1), pos-lo.astype(np.float32)
+
+    x,x1,fx = axis(left,right,logits.shape[1],width)
+    y,y1,fy = axis(top,bottom,logits.shape[0],height)
+    rows = logits[y[0]:y1[-1]+1]
+    horizontal = rows[:,x]*(1-fx) + rows[:,x1]*fx
+    values = horizontal[y-y[0]]*(1-fy[:,None]) + horizontal[y1-y[0]]*fy[:,None]
+    return values > 0
+
+
+def review_small_gaps(view, candidates, typical):
+    """Only suggest residual patches near known bodies, never count or measure."""
+    gray = cv2.cvtColor(view, cv2.COLOR_BGR2GRAY)
+    occupied = np.zeros_like(gray)
+    for c in candidates:
+        if c.counted or c.count_reason == 'crowded_review':
+            cv2.fillPoly(occupied,[c.contour.astype(np.int32)],1)
+    def disk(fraction):
+        side = 2*round(fraction*typical)+1
+        return cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(side,side))
+    background = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, disk(.275))
+    residual = ((background-gray > 8) & (gray > 72) & (view.max(2)-view.min(2)<35)
+                & (occupied == 0)).astype(np.uint8)
+    opened = cv2.morphologyEx(residual,cv2.MORPH_OPEN,disk(.07))
+    near = cv2.distanceTransform(1-occupied,cv2.DIST_L2,3)
+    for contour in cv2.findContours(opened,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x,y,w,h = cv2.boundingRect(contour)
+        if not .55*typical <= max(w,h) <= 1.75*typical:
+            continue
+        area = cv2.contourArea(contour)
+        if not .075*typical**2 < area < .75*typical**2:
+            continue
+        if min(x,y,gray.shape[1]-x-w,gray.shape[0]-y-h) < .08*typical:
+            continue
+        if np.min(near[contour[:,0,1],contour[:,0,0]]) > .8*typical:
+            continue
+        from measurement import Candidate
+        item = Candidate(contour,None,None,'low_confidence')
+        item.count_reason = 'crowded_review'
+        candidates.append(item)
+
+
 class LocalInstanceSegmenter:
     def __init__(self,model_path=None,texture_model_path=None):
         import torch
@@ -587,6 +638,17 @@ class LocalInstanceSegmenter:
         import torch
         h,w=frame.shape[:2]
         image,scale,(dx,dy,right_edge,bottom_edge)=detector_input(frame,size)
+        # Cache only within one analysis. Identical padded pixels can still
+        # have different source coordinates, so include the mapping as well.
+        cache = getattr(self, '_frame_predictions', None)
+        if cache is not None:
+            key = (h,w,size,dx,dy,right_edge,bottom_edge,hashlib.sha256(image).digest())
+            entry = cache.get(key)
+            if entry is not None and entry[0] <= confidence:
+                self._reused += 1
+                return [dict(p,mask=p['mask'].copy()) for p in entry[1] if p['score'] > confidence]
+            requested = confidence
+            confidence = min(confidence, .25 if size in (416,512) else .35)
         tensor=torch.from_numpy(image[:,:,::-1].copy().transpose(2,0,1)[None]).to(self.device).float()/255
         with torch.inference_mode():
             output=self.model(tensor)
@@ -608,11 +670,17 @@ class LocalInstanceSegmenter:
                 coefficients=prediction[int(selected[i]),4+nc:]
                 logits=(coefficients@proto.reshape(proto.shape[0],-1)).reshape(proto.shape[1:]).cpu().numpy()
                 logits=cv2.resize(logits,(size,size))[dy:bottom_edge,dx:right_edge]
-                native=cv2.resize(logits,(w,h))
-                mask=(native[top:bottom,left:right]>0).astype(np.uint8)
+                mask=resized_mask(logits,w,h,left,top,right,bottom).astype(np.uint8)
                 if mask.sum()<10:continue
                 result.append({'mask':mask,'offset':(left,top),'score':float(scores[i]),
                                'box':(left,top,right,bottom),'source':'whole'})
+            if cache is not None:
+                cost = sum(p['mask'].nbytes for p in result)
+                if cost + self._cache_bytes <= 32*1024*1024:
+                    cache[key] = (confidence,result)
+                    self._cache_bytes += cost
+                    return [dict(p,mask=p['mask'].copy()) for p in result if p['score'] > requested]
+                return [p for p in result if p['score'] > requested]
             return result
 
     def recheck_thin_bodies(self,view,proposals,probability,*,detailed=False):
@@ -1266,13 +1334,13 @@ class LocalInstanceSegmenter:
                 if y+h > view.shape[0] or x+w > view.shape[1]:
                     continue
                 area = np.count_nonzero(mask)
-                if not (.5*typical <= max(w,h) <= 1.65*typical and area > 0):
+                if not (.5*typical <= max(w,h) <= (1.85 if crowded else 1.65)*typical and area > 0):
                     continue
                 thickness = area / max(w,h)
-                if not .013*short <= thickness <= .42*max(w,h):
+                if not .013*short <= thickness <= (.52 if crowded else .42)*max(w,h):
                     continue
                 minor, major = sorted(cv2.minAreaRect(cv2.findNonZero(mask.astype(np.uint8)))[1])
-                if minor < .012*short or major < (1.85 if crowded else 2.5)*minor:
+                if minor < .012*short or major < (1.6 if crowded else 2.5)*minor:
                     continue
                 p = dict(mask=mask, offset=(x,y), score=pred['score'])
                 if pred['score'] >= .7:
@@ -1290,7 +1358,9 @@ class LocalInstanceSegmenter:
             x,y = seed['offset']
             h,w = seed['mask'].shape
             if crowded and max(min(x,view.shape[1]-x-w),min(y,view.shape[0]-y-h)) < .02*short:
-                continue
+                patch = view[y:y+h,x:x+w][seed['mask']>0]
+                if typical < .14*short or np.median(patch) < 105 or max(w,h) < 2*min(w,h):
+                    continue
             if seed['score'] < .55:
                 break
             matches = []
@@ -1301,10 +1371,15 @@ class LocalInstanceSegmenter:
             if len(set((a,b) for a,b,_ in matches)) < (2 if crowded else 3) or len({a for a,b,p in matches}) < 2:
                 continue
             review = None
+            duplicates = []
             for c,r in regions:
                 common = intersection(seed,r)
                 mass = np.count_nonzero(r['mask'])
                 if common <= .20*min(area,mass):
+                    continue
+                if (crowded and review is not None and not c.counted and c.reason == 'low_confidence'
+                        and common >= .45*(area+mass-common)):
+                    duplicates.append(c)
                     continue
                 if (c.counted or c.reason != 'low_confidence' or review is not None
                         or (common < .45*(area+mass-common) and not (crowded and common >= .85*mass and common >= .30*area and seed['score'] >= .75))):
@@ -1322,6 +1397,9 @@ class LocalInstanceSegmenter:
                 body.count_reason = 'crowded_review' if crowded else body.reason
                 body.confidence = seed['score']
                 if review is not None:
+                    for duplicate in duplicates:
+                        candidates[:] = [c for c in candidates if c is not duplicate]
+                        regions = [(c,r) for c,r in regions if c is not duplicate]
                     candidates[next(i for i,c in enumerate(candidates) if c is review)] = body
                     regions = [(c,r) for c,r in regions if c is not review]
                 else:
@@ -1346,6 +1424,8 @@ class LocalInstanceSegmenter:
         # Weak rim detections are review-only. Two different views must
         # agree even for review, and a counted mask always has priority.
         if crowded:
+            if typical < .14*short:
+                review_small_gaps(view,candidates,typical)
             return added, len(passes)
         edge_views = self.edge_review(view, candidates, regions, typical)
         self.review_occlusions(view, candidates, typical)
@@ -1779,7 +1859,16 @@ class LocalInstanceSegmenter:
         return 1, turn
 
     def analyze(self,frame,settings,roi=None,*,adaptive_tiles=False):
-        """Scale small-body tiles only when explicitly requested."""
+        self._frame_predictions = {}
+        self._reused = self._cache_bytes = 0
+        try:
+            result = self._analyze_frame(frame,settings,roi,adaptive_tiles=adaptive_tiles)
+            self.last_info['reused_views'] = self._reused
+            return result
+        finally:
+            self._frame_predictions = None
+
+    def _analyze_frame(self,frame,settings,roi=None,*,adaptive_tiles=False):
         settings.validate()
         effective=roi or automatic_camera_roi(frame)
         # Empty/dark inputs must not inherit the preceding frame's headcount,

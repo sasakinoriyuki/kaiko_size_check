@@ -102,3 +102,41 @@ class DenseConsensusTest(unittest.TestCase):
         self.assertIsNotNone(body.visible_path)
         self.assertTrue(np.all(body.visible_path[:,1] >= 62))
         self.assertLess(body.visible_length_px,81)
+
+    def test_cropped_resize_matches_linear_grid(self):
+        import cv2
+        from instance_detector import resized_mask
+        rng = np.random.default_rng(44)
+        src = rng.normal(size=(69,92)).astype(np.float32)
+        full = cv2.resize(src,(320,180))
+        for x,y in [(0,0),(17,54),(280,160)]:
+            mask = resized_mask(src,320,180,x,y,x+40,y+20)
+            np.testing.assert_array_equal(mask,full[y:y+20,x:x+40]>0)
+
+    def test_prediction_cache_does_not_survive_frame(self):
+        from unittest.mock import patch
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        def analyze(*args,**kwargs):
+            self.assertEqual(engine._frame_predictions,{})
+            engine._frame_predictions['previous'] = True
+            engine.last_info = {}
+        with patch.object(engine,'_analyze_frame',side_effect=analyze):
+            for i in range(2):
+                engine.analyze(None,None)
+                self.assertIsNone(engine._frame_predictions)
+        with patch.object(engine,'_analyze_frame',side_effect=ValueError):
+            with self.assertRaises(ValueError):
+                engine.analyze(None,None)
+            self.assertIsNone(engine._frame_predictions)
+
+    def test_small_residuals_only_flag_nearby_patches(self):
+        from instance_detector import review_small_gaps
+        view = np.full((500,500,3),170,np.uint8)
+        view[150:180,150:245] = 110
+        view[350:380,150:245] = 110
+        group = [contour_candidate(np.ones((25,110),np.uint8),(150,95))]
+        group[0].counted = True
+        review_small_gaps(view,group,100)
+        self.assertEqual(len(group),2)
+        self.assertFalse(group[-1].counted)
+        self.assertIsNone(group[-1].length_px)
