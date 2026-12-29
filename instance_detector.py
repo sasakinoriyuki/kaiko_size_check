@@ -1268,7 +1268,85 @@ class LocalInstanceSegmenter:
         # Weak rim detections are review-only. Two different views must
         # agree even for review, and a counted mask always has priority.
         edge_views = self.edge_review(view, candidates, regions, typical)
+        self.review_occlusions(view, candidates, typical)
         return added, len(passes) + edge_views
+
+    @staticmethod
+    def review_occlusions(view, candidates, typical):
+        """Flag exposed pieces around crossings. Do not infer a hidden path."""
+        if typical < 100:
+            return 0
+        occupied = np.zeros(view.shape[:2], np.uint8)
+        for c in candidates:
+            cv2.fillPoly(occupied, [c.contour.astype(np.int32)], 1)
+        gray = cv2.cvtColor(view, cv2.COLOR_BGR2GRAY)
+        radius = max(3, round(.24*typical))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1,)*2)
+        background = cv2.dilate(gray, kernel)
+        residual = ((background-gray > 30) & (gray > 70)
+                    & (view.max(2)-view.min(2) < 30) & (occupied == 0))
+        size = 2*max(2, round(.024*typical))+1
+        clean = cv2.morphologyEx(residual.astype(np.uint8), cv2.MORPH_OPEN,
+                                 cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size,size)))
+        parts = []
+        for contour in cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
+            area = cv2.contourArea(contour)
+            if not .019*typical**2 < area < .14*typical**2:
+                continue
+            x,y,w,h = cv2.boundingRect(contour)
+            if not .20*typical < max(w,h) < .9*typical:
+                continue
+            center, axes = cv2.PCACompute(contour[:,0].astype(np.float32), mean=None)
+            parts.append((contour, center[0], axes[0], area))
+        if len(parts) > 60:
+            return 0
+
+        def flag(contour, second=None):
+            from measurement import Candidate
+            item = Candidate(contour, None, None, 'low_confidence')
+            item.count_reason = 'occlusion_review'
+            item.review_piece = second
+            candidates.append(item)
+
+        used = set()
+        found = 0
+        for i,(a, start, axis, area) in enumerate(parts):
+            if i in used:
+                continue
+            for j in range(i+1,len(parts)):
+                b, end, direction, mass = parts[j]
+                delta = end-start
+                distance = np.linalg.norm(delta)
+                if j in used or not .35*typical < distance < .86*typical:
+                    continue
+                if min(area,mass) < .45*max(area,mass):
+                    continue
+                if min(abs(axis@delta),abs(direction@delta)) < .88*distance:
+                    continue
+                # Both fragments must point across an existing silhouette.
+                xx,yy = np.rint(np.linspace(start,end,50)).astype(int).T
+                if not .10 <= occupied[yy,xx].mean() <= .65:
+                    continue
+                flag(a,b)
+                used.update((i,j))
+                found += 1
+                break
+        for i,(contour, center, axis, area) in enumerate(parts):
+            if i in used:
+                continue
+            minor,major = sorted(cv2.minAreaRect(contour)[1])
+            if major < .40*typical or major < 2*minor or area < .04*typical**2:
+                continue
+            # A single stub must touch an existing outline near a tip.
+            projection = (contour[:,0]-center) @ axis
+            for tip in (projection.argmin(),projection.argmax()):
+                x,y = contour[tip,0]
+                r = max(3,round(.045*typical))
+                if occupied[max(0,y-r):y+r+1,max(0,x-r):x+r+1].any():
+                    flag(contour)
+                    found += 1
+                    break
+        return found
 
     def edge_review(self, view, candidates, regions, typical):
         height, width = view.shape[:2]
@@ -1782,6 +1860,8 @@ class LocalInstanceSegmenter:
         crowded_holds = hold_crowded_lengths(candidates)
         confirmed_segments = measure_confirmed_segments(candidates)
         for c in candidates:
+            if getattr(c, "review_piece", None) is not None:
+                c.review_piece = c.review_piece + np.asarray(offset)
             c.contour=c.contour+np.asarray(offset)
             if c.path is not None:c.path=c.path+np.asarray(offset)
             if c.visible_path is not None:c.visible_path=c.visible_path+np.asarray(offset)

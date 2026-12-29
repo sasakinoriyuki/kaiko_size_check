@@ -48,3 +48,18 @@ class DenseConsensusTest(unittest.TestCase):
         self.assertFalse(group[0].counted)
         self.assertIsNone(group[0].length_px)
         self.assertEqual(group[0].count_reason,'edge_review')
+
+    def test_crossing_review_keeps_separate_pieces_without_counting(self):
+        view = np.full((400,400,3),190,np.uint8)
+        view[100:300,180:210] = 110
+        bar = contour_candidate(np.ones((48,200),np.uint8),(90,176))
+        bar.counted = True
+        group = [bar]
+        check = LocalInstanceSegmenter.review_occlusions
+        self.assertEqual(check(view,group,220),1)
+        self.assertIsNotNone(group[-1].review_piece)
+        self.assertFalse(group[-1].counted)
+        self.assertIsNone(group[-1].length_px)
+        self.assertIsNone(group[-1].visible_length_px)
+        self.assertEqual(check(view,[],220),0)
+        self.assertEqual(check(np.full_like(view,180),[bar],220),0)

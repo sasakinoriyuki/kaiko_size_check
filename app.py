@@ -983,7 +983,10 @@ class App:
                                  if result.get(key) is not None} if job.backend.startswith('scratch') or job.backend == 'instance' else {})
         if job.backend == 'instance':
             self.last_model_info.update(result.get('measurement_info',{}))
-            self.last_model_info['instances'] = [{'id':c.instance_id,'counted':c.counted,'confidence':c.confidence,'count_reason':c.count_reason,'length_px':c.length_px,'reason':c.reason,'visible_length_px':c.visible_length_px,'visible_note':c.visible_note,'contour_source_xy':c.contour.reshape(-1,2).tolist(),**dimension_record(c,self.ppmm)} for c in result['candidates']]
+            self.last_model_info['instances'] = [{'id':c.instance_id,'counted':c.counted,'confidence':c.confidence,'count_reason':c.count_reason,'length_px':c.length_px,'reason':c.reason,'visible_length_px':c.visible_length_px,'visible_note':c.visible_note,'contour_source_xy':c.contour.reshape(-1,2).tolist(),
+                **({'review_piece_xy':c.review_piece.reshape(-1,2).tolist()}
+                   if getattr(c,'review_piece',None) is not None else {}),
+                **dimension_record(c,self.ppmm)} for c in result['candidates']]
         self.candidates = result["candidates"]
         self.mask = result.get("preview_mask") if job.backend.startswith("scratch_preview") else None
         self.show_mask.set(False)
@@ -1243,7 +1246,9 @@ class App:
         for c in shown:
             instance_mode=self.selected_ai_engine()=='instance' and getattr(self,'ai_mode','off')!='off'
             if instance_mode and not c.counted:
-                if getattr(c, 'count_reason', '') == 'edge_review':
+                if getattr(c, 'count_reason', '') in ('edge_review', 'occlusion_review'):
+                    if getattr(c, 'review_piece', None) is not None:
+                        cv2.drawContours(frame, [c.review_piece], -1, (255,210,255), 2)
                     x,y = c.contour.reshape(-1,2).mean(0).astype(int)
                     cv2.drawContours(frame, [c.contour], -1, (255,210,255), 2)
                     for ink, thickness in [((0,0,0),4), ((255,210,255),2)]:
