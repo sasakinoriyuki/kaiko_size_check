@@ -52,6 +52,20 @@ def run(installed_root,expected_version,rounds=3,coin_trial=False):
                 devices[0].set.assert_any_call(cv2.CAP_PROP_FRAME_WIDTH, 1920)
                 if attempt == 2:
                     devices[-1].set.assert_not_called()
+        if hasattr(app, 'camera_preview'):
+            root.update()
+            with patch('app.Capture') as capture:
+                import queue
+                capture.return_value.frames = queue.Queue()
+                capture.return_value.terminal = None
+                app.open_camera()
+                root.update()
+                probe = np.full((128,192,3),105,np.uint8)
+                app.camera_preview(probe)
+                assert app.live_photo is not None and app.frame is None
+                app.stop_capture()
+                assert app.live_photo is None and str(app.camera_tab) not in app.camera_panel.tabs()
+                capture.return_value.close.assert_called_once()
         if hasattr(app, 'compact_toolbar'):
             root.update()
             original = root.geometry()

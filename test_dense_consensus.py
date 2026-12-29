@@ -140,3 +140,33 @@ class DenseConsensusTest(unittest.TestCase):
         self.assertEqual(len(group),2)
         self.assertFalse(group[-1].counted)
         self.assertIsNone(group[-1].length_px)
+
+    def test_camera_reuse_requires_matching_series_and_pixels(self):
+        from unittest.mock import patch
+        import torch
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        engine.device = 'cpu'
+        frame = np.zeros((64,64,3),np.uint8)
+        class Stub:
+            model = [type('Head',(),{'nc':1})()]
+            calls = 0
+            def __call__(self,tensor):
+                self.calls += 1
+                values = torch.tensor([32.,32.,20.,20.,.8,1.]).reshape(1,6,1)
+                return values,(None,None,torch.ones(1,1,16,16))
+        engine.model = Stub()
+        def run(image,*args,**kwargs):
+            engine.last_info = {}
+            result = engine.predict(image,64)
+            self.assertTrue(result[0]['mask'].any())
+            result[0]['mask'][:] = 0
+        with patch.object(engine,'_analyze_frame',side_effect=run):
+            engine.analyze(frame,None,camera_token='a')
+            engine.analyze(frame,None,camera_token='a')
+            self.assertEqual(engine.model.calls,1)
+            frame[10,10] = 1
+            engine.analyze(frame,None,camera_token='a')
+            engine.analyze(frame,None,camera_token='b')
+            engine.analyze(frame,None)
+            self.assertEqual(engine.model.calls,4)
+            self.assertEqual(engine._camera_predictions,{})

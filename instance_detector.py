@@ -62,6 +62,14 @@ def load_detector(path,device='cpu'):
     allowed.extend([np.dtypes.Float16DType,np.dtypes.Float32DType,np.dtypes.Float64DType])
     with torch.serialization.safe_globals(allowed):checkpoint=torch.load(path,map_location='cpu',weights_only=True)
     model=checkpoint['model'].float().eval().to(device)
+    if str(device) == 'cpu':
+        # Fold evaluation-only batch normalization into the pinned DSRI Conv.
+        from kaiko_dsri.nn.modules.conv import Conv
+        for layer in model.modules():
+            if type(layer) is Conv and hasattr(layer, 'bn'):
+                layer.conv = torch.nn.utils.fuse_conv_bn_eval(layer.conv,layer.bn)
+                del layer.bn
+                layer.forward = layer.forward_fuse
     head=model.model[-1];head.export=False;head.dynamic=True;head.stride=head.stride.to(device)
     return model
 
@@ -638,12 +646,21 @@ class LocalInstanceSegmenter:
         import torch
         h,w=frame.shape[:2]
         image,scale,(dx,dy,right_edge,bottom_edge)=detector_input(frame,size)
-        # Cache only within one analysis. Identical padded pixels can still
+        # Reuse only identical model inputs. Identical padded pixels can still
         # have different source coordinates, so include the mapping as well.
         cache = getattr(self, '_frame_predictions', None)
         if cache is not None:
             key = (h,w,size,dx,dy,right_edge,bottom_edge,hashlib.sha256(image).digest())
             entry = cache.get(key)
+            if entry is None:
+                previous = getattr(self, '_previous', {}).get(key)
+                if previous is not None and previous[0] <= confidence:
+                    self._camera_hits += 1
+                    entry = previous
+                    cost = sum(p['mask'].nbytes for p in entry[1])
+                    if self._cache_bytes + cost <= 32*1024*1024:
+                        cache[key] = entry
+                        self._cache_bytes += cost
             if entry is not None and entry[0] <= confidence:
                 self._reused += 1
                 return [dict(p,mask=p['mask'].copy()) for p in entry[1] if p['score'] > confidence]
@@ -1858,14 +1875,27 @@ class LocalInstanceSegmenter:
         alternate.reason = alternate.count_reason = reason
         return 1, turn
 
-    def analyze(self,frame,settings,roi=None,*,adaptive_tiles=False):
+    def analyze(self,frame,settings,roi=None,*,adaptive_tiles=False,camera_token=None):
+        # Never retain camera frames or carry measurements between frames.
+        self._previous = {}
+        identity = (camera_token, frame.shape, roi, adaptive_tiles) if camera_token is not None else None
+        if identity is not None and identity == getattr(self,'_camera_identity',None):
+            self._previous = self._camera_predictions
+        self._camera_identity = None
+        self._camera_predictions = {}
+        self._camera_hits = 0
         self._frame_predictions = {}
         self._reused = self._cache_bytes = 0
         try:
             result = self._analyze_frame(frame,settings,roi,adaptive_tiles=adaptive_tiles)
             self.last_info['reused_views'] = self._reused
+            self.last_info['camera_reused_views'] = self._camera_hits
+            if identity is not None:
+                self._camera_predictions = self._frame_predictions
+                self._camera_identity = identity
             return result
         finally:
+            self._previous = {}
             self._frame_predictions = None
 
     def _analyze_frame(self,frame,settings,roi=None,*,adaptive_tiles=False):

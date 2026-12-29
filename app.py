@@ -338,6 +338,12 @@ class App:
         panel.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
         side = ttk.Frame(panel, padding=4)
         chart_tab = ttk.Frame(panel, padding=4)
+        self.camera_panel = panel
+        self.camera_tab = ttk.Frame(panel)
+        self.live_label = ttk.Label(self.camera_tab, anchor="center", text="映像待ち")
+        self.live_label.pack(expand=True, fill="both")
+        ttk.Label(self.camera_tab, text="現在の映像です。左の輪郭は解析した時点のものです。",
+                  wraplength=260).pack(pady=6)
         panel.add(side, text="測定結果")
         panel.add(chart_tab, text="グラフ・凡例")
         self.result = tk.StringVar()
@@ -400,7 +406,28 @@ class App:
             self.io_error = str(exc)
             self.status.set(f"OBS用テキストの保存に失敗しました: {exc}")
 
+    def camera_preview(self, frame=None, message="映像待ち"):
+        # This preview is never used for measurements, calibration or saving.
+        if not hasattr(self, "live_label"):
+            return
+        label = self.live_label
+        if frame is None:
+            label.configure(image="", text=message)
+            self.live_photo = None
+            return
+        if not label.winfo_ismapped():
+            return
+        h,w = frame.shape[:2]
+        scale = min(label.winfo_width()/w,label.winfo_height()/h,1.)
+        size = (max(1,int(scale*w)),max(1,int(scale*h)))
+        preview = cv2.resize(frame,size,interpolation=cv2.INTER_LINEAR)
+        self.live_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(preview,cv2.COLOR_BGR2RGB)))
+        label.configure(image=self.live_photo,text="")
+
     def stop_capture(self):
+        if hasattr(self,"camera_panel") and str(self.camera_tab) in self.camera_panel.tabs():
+            self.camera_panel.forget(self.camera_tab)
+            self.camera_preview()
         if self.capture:
             self.capture.close()
             self.capture = None
@@ -476,6 +503,9 @@ class App:
             return
         self.reset_source(f"camera:{index}")
         self.capture = Capture(index, camera=True)
+        self.waiting_first_result = self.selected_ai_engine() == "instance"
+        self.camera_panel.add(self.camera_tab,text="ライブ")
+        self.camera_panel.select(self.camera_tab)
 
     def open_data(self):
         return self.open_folder(self.data)
@@ -862,6 +892,8 @@ class App:
         self.mode, self.points = "auto", []
         if self.capture:
             if self.paused:
+                if self.capture.camera:
+                    self.camera_preview(message="一時停止中")
                 self.capture.pause.set()
             else:
                 self.capture.pause.clear()
@@ -943,7 +975,8 @@ class App:
             return
         job = AIJob(frame.copy(), position, self.settings, self.roi,
                     (self.series, self.ai_generation), backend=self.selected_ai_engine(),
-                    adaptive_tiles=getattr(self, 'adaptive_tiles', False))
+                    adaptive_tiles=getattr(self, 'adaptive_tiles', False),
+                    live_camera=self.ai_mode == 'live' and getattr(self.capture,'camera',False))
         if self.ai_worker.submit(job):
             self.ai_pending = False
             timing = "蚕を個別に検出・体長を計算しています。初回はモデルを準備します。" if job.backend == 'instance' else ("自作モデルで解析中です。" if job.backend.startswith("scratch") else ("詳細探索中です。CPUでは数分かかる場合があります。" if self.settings.ai_search == "fine" else "AI解析中です。CPUでは数十秒かかる場合があります。"))
@@ -997,6 +1030,10 @@ class App:
         if job.backend == 'instance':
             mode = '縮小画像の再探索' if job.adaptive_tiles else '自動計測・推定'
             prefix = f"{mode}（{result['device']}・{result['seconds']:.1f}秒）\n"
+            if getattr(job,"live_camera",False) and getattr(self,"waiting_first_result",False):
+                self.waiting_first_result = False
+                if hasattr(self,"camera_panel"):
+                    self.camera_panel.select(0)
             self.publish_candidates('auto_instance_estimate',prefix,self.ai_mode == 'single')
             self.tell(f"頭数・サイズを推定しました（{result['seconds']:.1f}秒）。緑は全長、黄点線は見える連続部分だけの参考値です。全長平均に可視部分は含めません。")
             return
@@ -1343,9 +1380,13 @@ class App:
                     self.ai_generation += 1
                     self.write_obs("蚕CHANNEL | 映像停止 | 現在の測定値なし")
                     self.tell(self.capture.terminal)
+                    if self.capture.camera:
+                        self.camera_preview(message="映像停止")
             else:
                 if not self.paused and not self.ended:
                     self.latest_acquired = acquired
+                    if self.capture.camera:
+                        self.camera_preview(frame)
                     if self.frame is None or time.monotonic() - self.last_analysis >= .5:
                         if self.frame is not None and frame.shape[:2] != self.frame.shape[:2]:
                             self.ppmm, self.calibration_points, self.roi = None, [], None
@@ -1365,6 +1406,7 @@ class App:
             if self.capture.camera and not self.paused and not self.ended:
                 # Drivers sometimes block without reporting an error. Never retain a live value forever.
                 if self.latest_acquired is not None and time.monotonic() - self.latest_acquired > 5:
+                    self.camera_preview()
                     self.write_obs("蚕CHANNEL | 映像更新待ち | 現在の測定値なし")
         self.root.after(80, self.tick)
 
