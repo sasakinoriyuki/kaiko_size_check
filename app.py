@@ -359,7 +359,7 @@ class App:
         ttk.Label(chart_tab, text="平均長の推移（この起動内・測定できた個体）", wraplength=280).pack(anchor="w", pady=3)
         self.chart = tk.Canvas(chart_tab, width=280, height=150, bg="white", highlightthickness=0)
         self.chart.pack()
-        ttk.Label(chart_tab, text="緑：全長推定／黄点線：見える部分\n橙：全長保留／灰：頭数の要確認\n体幅は胴体中央の推定幅です。\n番号は画面内の仮番号です。", wraplength=280).pack(anchor="w")
+        ttk.Label(chart_tab, text="緑：全長推定／黄点線：見える部分\n橙：全長保留／灰・？：頭数に含めない候補\n体幅は胴体中央の推定幅です。\n番号は画面内の仮番号です。", wraplength=280).pack(anchor="w")
         ttk.Label(chart_tab, text="誤検出・見逃しは残ります。\n葉の下の個体は数えられません。\n同じ個体の成長率を表すグラフではありません。", wraplength=280).pack(anchor="w", pady=6)
 
     def start_improvement(self):
@@ -1243,6 +1243,13 @@ class App:
         for c in shown:
             instance_mode=self.selected_ai_engine()=='instance' and getattr(self,'ai_mode','off')!='off'
             if instance_mode and not c.counted:
+                if getattr(c, 'count_reason', '') == 'edge_review':
+                    x,y = c.contour.reshape(-1,2).mean(0).astype(int)
+                    cv2.drawContours(frame, [c.contour], -1, (255,210,255), 2)
+                    for ink, thickness in [((0,0,0),4), ((255,210,255),2)]:
+                        cv2.putText(frame, "?", (int(x),int(y)), cv2.FONT_HERSHEY_SIMPLEX,
+                                    .8, ink, thickness)
+                    continue
                 option=getattr(self,'show_uncertain',None)
                 if option is None or not option.get():continue
             color = ((230, 180, 30) if c.reason.startswith("semantic_preview") else

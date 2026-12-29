@@ -155,7 +155,7 @@ def measure_confirmed_segments(candidates):
             part = measure_mask(component, (x, y))
             # A jagged perimeter can leave a tiny loop in the skeleton.
             # Retry inside the shared pixels only, without filling gaps.
-            if part is not None and part.reason == 'loop' and c.reason == 'dense_group_recheck':
+            if part is not None and part.reason == 'loop' and c.reason in ('dense_group_recheck', 'overlap', 'overlap_at_end', 'rotated_body_recheck'):
                 for radius in (1, 2, 3):
                     inner = cv2.erode(component.astype(np.uint8), np.ones((3,3), np.uint8),
                                       iterations=radius, borderType=cv2.BORDER_CONSTANT, borderValue=0)
@@ -1173,6 +1173,7 @@ class LocalInstanceSegmenter:
             return 0, 0
         regions = [(c, contour_region(c)) for c in candidates]
         votes = []
+        outlines = []
         modes = [(512, 0), (640, 0), (416, 2), (512, 2), (768, 1), (960, 1), (416, 1), (960, 0)]
         # Retain letterbox context for a second alignment of the detector grid.
         passes = [(view, size, turn) for size,turn in modes]
@@ -1200,6 +1201,8 @@ class LocalInstanceSegmenter:
                 if minor < .012*short or major < 2.5*minor:
                     continue
                 p = dict(mask=mask, offset=(x,y), score=pred['score'])
+                if pred['score'] >= .7:
+                    outlines.append((turn, p, area))
                 if any(intersection(p,r) > .20*min(area,np.count_nonzero(r['mask']))
                        for c,r in regions if c.counted or c.reason != 'low_confidence'):
                     continue
@@ -1247,7 +1250,66 @@ class LocalInstanceSegmenter:
                     candidates.append(body)
                 regions.append((body,seed))
                 added += 1
-        return added, len(passes)
+        # Reuse independent detections even when the original length is
+        # vetoed later for contact with another animal. Never restore a full length.
+        for c, region in regions:
+            if not c.counted or c.visible_length_px is not None:
+                continue
+            area = np.count_nonzero(region['mask'])
+            support = {}
+            for turn, p, mass in outlines:
+                common = intersection(p, region)
+                iou = common / (mass + area - common)
+                if iou >= .72 and (turn not in support or iou > support[turn][0]):
+                    support[turn] = (iou, p)
+            if len(support) >= 2:
+                best = sorted(support.values(), key=lambda item: -item[0])
+                c._visible_pair = best[0][1], best[1][1]
+        # Weak rim detections are review-only. Two different views must
+        # agree even for review, and a counted mask always has priority.
+        edge_views = self.edge_review(view, candidates, regions, typical)
+        return added, len(passes) + edge_views
+
+    def edge_review(self, view, candidates, regions, typical):
+        height, width = view.shape[:2]
+        short = min(height, width)
+        if short < 640:
+            return 0
+        seen = []
+        modes = [(1,512), (-1,512), (0,416), (0,352)]
+        for turn, size in modes:
+            image = np.ascontiguousarray(np.rot90(view, -turn))
+            for pred in self.predict(image, size, .25):
+                l,t,r,b = pred['box']
+                x,y = {1:(t,height-r), -1:(width-b,l), 0:(l,t)}[turn]
+                mask = np.ascontiguousarray(np.rot90(pred['mask'], turn))
+                h,w = mask.shape
+                if not 0 <= min(x,y,width-x-w,height-y-h) <= .025*short:
+                    continue
+                area = np.count_nonzero(mask)
+                span = max(w,h)
+                if not (.40*typical <= span <= 1.35*typical and .012*short <= area/span <= .40*span):
+                    continue
+                proposal = dict(mask=mask, offset=(x,y))
+                if any(intersection(proposal,other) > .15*min(area,np.count_nonzero(other['mask']))
+                       for _,other in regions):
+                    continue
+                score = pred['score']
+                for mode, other, previous, mass in seen:
+                    if mode == (turn,size) or (mode[0] == turn and max(previous,score) < .75):
+                        continue
+                    common = intersection(proposal,other)
+                    if common < .66*(area+mass-common):
+                        continue
+                    review = contour_candidate(mask,(x,y),reason='low_confidence')
+                    review.counted = False
+                    review.confidence = max(previous,score)
+                    review.count_reason = 'edge_review'
+                    candidates.append(review)
+                    regions.append((review,proposal))
+                    break
+                seen.append(((turn,size),proposal,score,area))
+        return len(modes)
 
     def recheck_dense_groups(self, view, candidates):
         """Compare wide views at different scales when many animals share a frame."""

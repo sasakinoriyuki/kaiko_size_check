@@ -1,17 +1,17 @@
 {
   "files": {
     "ai_measurement.py": "a5041a506e455ed744c4a35694a3a0f7313b7331f362322c0605ff040741f9e6",
-    "app.py": "190166c51980d54fa70ed73540794df306618334294d7e506bcc8a9f7464856e",
+    "app.py": "f163bccb080302dd48621aebc9d356e4a166a96795634677ae2069d1a0d83319",
     "beta_updates.py": "20a9270db72c14a8d7cf7cbc86d8be068662fb037356b529f6d2e2bf67e95056",
     "coin_scale.py": "e4c380b35e26eb1fbd5f9b663716d2df85fdee3a7242968ca18fb5808e2b37c4",
     "improvement_review.py": "0de9bd007b78a7a1ac13ef29d80194d8ee6f552999065daa36d4a4dc49d91ff1",
     "improvement_ui.py": "18b5060497e49427c8bf79e96f2c0911d419a56dbd72af139a10f37f2460301e",
-    "instance_detector.py": "8074ed2f598d60da91ae70e4914bb0a8f4f5127e7034d553e6162637d82d5d45",
+    "instance_detector.py": "cada8b3ac7348ae9192c8074b3f1291a98b1f7f93e7e73895ab9d8162855ef2b",
     "review_detector_evaluation.py": "e71ac20e81c362d7cb8236aae37011900adcf5ed2df6a45a949166f6a5c061fe",
     "review_detector_training.py": "7df2cfcb56e4e2e773b93d35d13bc82d4cffb37d3c5ca48ced5a3c02a2d8d2b2",
     "review_learning.py": "5b33d24e6b42e3ef18e772f36794fe8029de0ad5ececfb1979707209334cc21e"
   },
-  "release_sequence": 31,
+  "release_sequence": 32,
   "schema": 1,
-  "version": "v14-beta.8"
+  "version": "v14-beta.9"
 }

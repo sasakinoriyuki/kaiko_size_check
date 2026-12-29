@@ -31,3 +31,20 @@ class DenseConsensusTest(unittest.TestCase):
         self.assertIsNone(group[-1].length_px)
         self.assertEqual(measure_confirmed_segments(group), 1)
         self.assertIsNone(group[-1].length_px)
+
+    def test_rim_review_requires_agreement_and_never_counts(self):
+        engine = LocalInstanceSegmenter.__new__(LocalInstanceSegmenter)
+        view = np.full((720,960,3), 130, np.uint8)
+        # Same bottom-edge strip in opposite quarter turns.
+        strip = np.ones((140,30), np.uint8)
+        cw = dict(box=(0,400,30,540), mask=strip, score=.31)
+        ccw = dict(box=(690,420,720,560), mask=strip, score=.29)
+        group, regions = [], []
+        for second, expected in [([],0), ([ccw],1), ([ccw],1)]:
+            replies = iter([[cw], second, [], []])
+            engine.predict = lambda *args: next(replies)
+            engine.edge_review(view,group,regions,200)
+            self.assertEqual(len(group),expected)
+        self.assertFalse(group[0].counted)
+        self.assertIsNone(group[0].length_px)
+        self.assertEqual(group[0].count_reason,'edge_review')
