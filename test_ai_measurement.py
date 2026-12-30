@@ -364,5 +364,119 @@ class PromptTests(unittest.TestCase):
             self.assertIsNone(app.prompt_selected)
 
 
+
+class LiveTrackingTest(unittest.TestCase):
+    def setUp(self):
+        from ai_measurement import LiveTracker
+        self.tracker = LiveTracker()
+        self.frame = np.full((220, 420, 3), 150, np.uint8)
+
+    @staticmethod
+    def body(x, length=60, y=100):
+        from measurement import Candidate
+        rect = np.array([[x-30,y-8],[x+30,y-8],[x+30,y+8],[x-30,y+8]],np.int32)
+        return Candidate(rect, None, length, 'fixture', counted=True)
+
+    def test_identity_survives_reordering_and_temporary_miss(self):
+        t = self.tracker
+        t.update(self.frame, [self.body(50),self.body(200)])
+        for index in range(100):
+            bodies = [self.body(50),self.body(200)][::(-1)**index]
+            t.update(self.frame,bodies)
+            self.assertEqual([c.instance_id for c in bodies],[1,2][::(-1)**index])
+        ghost = self.body(55)
+        ghost.counted = False
+        for _ in range(t.MAX_MISSES):
+            status = t.update(self.frame,[self.body(200),ghost])
+            self.assertEqual(status['waiting'],1)
+            self.assertIsNone(ghost.instance_id)
+        partial = self.body(59,None)
+        partial.visible_length_px = 12
+        status = t.update(self.frame,[partial,self.body(202)])
+        self.assertEqual(status['recovered'],1)
+        self.assertEqual(partial.instance_id,1)
+        self.assertIsNone(partial.length_px)
+        self.assertEqual(t.tracks[1].length,60)
+        for _ in range(t.MAX_MISSES+1):
+            t.update(self.frame,[])
+        new = self.body(59)
+        t.update(self.frame,[new])
+        self.assertEqual(new.instance_id,3)
+
+    def test_crossing_and_size_conflict(self):
+        t = self.tracker
+        for a,b in [(70,120),(85,105),(100,90),(115,75)]:
+            left, right = self.body(a),self.body(b)
+            t.update(self.frame,[left,right] if a<b else [right,left])
+            self.assertEqual((left.instance_id,right.instance_id),(1,2))
+        t = type(t)()
+        t.update(self.frame,[self.body(100,45),self.body(115,81)])
+        bodies = [self.body(101,80),self.body(114,46)]
+        t.update(self.frame,bodies)
+        self.assertEqual([c.instance_id for c in bodies],[2,1])
+        new = self.body(114,120)
+        t.update(self.frame,[new])
+        self.assertEqual(new.instance_id,3)
+
+    def test_two_orientations_at_same_center_and_nearby_disappearance(self):
+        t = self.tracker
+        horizontal, vertical = self.body(100), self.body(100)
+        vertical.contour = vertical.contour[:, ::-1].copy()
+        t.update(self.frame, [horizontal, vertical])
+        t.update(self.frame, [vertical, horizontal])
+        self.assertEqual((vertical.instance_id, horizontal.instance_id), (2,1))
+        t.update(self.frame, [vertical])
+        self.assertEqual(vertical.instance_id,2)
+        t.update(self.frame, [horizontal, vertical])
+        self.assertEqual((vertical.instance_id, horizontal.instance_id), (2,1))
+
+    def test_flow_snapshot_and_missed_preview_only(self):
+        t = self.tracker
+        rng = np.random.default_rng(1)
+        self.frame[92:108,70:130] = rng.integers(40,180,(16,60,1),np.uint8)
+        t.update(self.frame,[self.body(100)])
+        sample = np.roll(self.frame,6,axis=1)
+        motion = t.advance(sample)
+        t.advance(np.roll(sample,6,axis=1))
+        self.assertAlmostEqual(motion[1][0][0],106,delta=.5)
+        self.assertAlmostEqual(t.locations[1][0],112,delta=.5)
+        empty = []
+        t.update(sample,empty,predicted=motion)
+        self.assertIn(1,t.locations)
+        self.assertEqual(empty,[])
+        self.assertFalse(t.advance(np.full_like(sample,150)))
+
+    def test_reset_on_seek_and_roi_or_resolution_change(self):
+        t = self.tracker
+        for i,(frame,roi,pos) in enumerate([(self.frame,None,10),(self.frame,None,0),
+                                             (self.frame,(0,0,200,200),1),
+                                             (self.frame[:200],(0,0,200,200),2)]):
+            body = self.body(100)
+            t.update(frame,[body],roi,pos)
+            self.assertEqual(body.instance_id,i+1)
+
+    def test_live_ids_in_app_results_and_csv(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = headless_app(folder)
+            app.capture = object()
+            app.ai_mode = 'live'
+            for xs in ([50,220],[221,51]):
+                app.last_log = -1e20
+                job = AIJob(self.frame, 2, app.settings, None,
+                            (app.series, app.ai_generation), backend='instance')
+                response = dict(job=job,error=None,candidates=[self.body(x) for x in xs],
+                                device='cpu',seconds=.1)
+                app.ai_worker = type('Worker',(),{'receive':lambda worker: response})()
+                app.poll_ai()
+            self.assertEqual([i['id'] for i in app.last_model_info['instances']],[2,1])
+            rows = read_rows(Path(folder)/'individual_sizes.csv')
+            self.assertEqual([r['frame_instance_id'] for r in rows],['1','2','2','1'])
+            self.assertIn('個体追跡中',app.result.get())
+            app.capture = None
+            app.reset_source('another')
+            self.assertFalse(app.tracker.tracks)
+
+
+
 if __name__ == "__main__":
     unittest.main()

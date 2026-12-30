@@ -30,7 +30,7 @@ from PIL import Image, ImageTk
 
 from measurement import Settings, analyze, calibrate, channel_roi, demo_frame, polyline_length, summarize
 from coin_scale import ONE_YEN_DIAMETER_MM, CoinReference, coin_pattern, find_coin_rim
-from ai_measurement import AIJob, AIWorker
+from ai_measurement import AIJob, AIWorker, LiveTracker
 from instance_counting import count_summary
 from visible_measurement import visible_segment_count
 from body_dimensions import DIMENSION_COLUMNS,dimension_record,dimension_text,populate_body_widths
@@ -185,6 +185,9 @@ class App:
         except (OSError,ValueError):pass
 
     def new_series(self):
+        # Scale changes start a new statistics series, but not new animal IDs.
+        if not hasattr(self, 'tracker'):
+            self.tracker = LiveTracker()
         self.series = uuid.uuid4().hex[:12]
         self.adaptive_tiles = False
         self.ai_generation = getattr(self, "ai_generation", 0) + 1
@@ -342,7 +345,7 @@ class App:
         self.camera_tab = ttk.Frame(panel)
         self.live_label = ttk.Label(self.camera_tab, anchor="center", text="映像待ち")
         self.live_label.pack(expand=True, fill="both")
-        ttk.Label(self.camera_tab, text="現在の映像です。左の輪郭は解析した時点のものです。",
+        ttk.Label(self.camera_tab, text="水色は追跡位置、灰色は再検出待ち。左の輪郭と測定値はAI解析時点のものです。",
                   wraplength=260).pack(pady=6)
         panel.add(side, text="測定結果")
         panel.add(chart_tab, text="グラフ・凡例")
@@ -365,7 +368,7 @@ class App:
         ttk.Label(chart_tab, text="平均長の推移（この起動内・測定できた個体）", wraplength=280).pack(anchor="w", pady=3)
         self.chart = tk.Canvas(chart_tab, width=280, height=150, bg="white", highlightthickness=0)
         self.chart.pack()
-        ttk.Label(chart_tab, text="緑：全長推定／黄点線：見える部分\n橙：全長保留／灰・？：頭数に含めない候補\n体幅は胴体中央の推定幅です。\n番号は画面内の仮番号です。", wraplength=280).pack(anchor="w")
+        ttk.Label(chart_tab, text="緑：全長推定／黄点線：見える部分\n橙：全長保留／灰・？：頭数に含めない候補\n体幅は胴体中央の推定幅です。\nカメラと録画の番号は追跡IDです。重なりで入れ替わる場合があります。", wraplength=280).pack(anchor="w")
         ttk.Label(chart_tab, text="誤検出・見逃しは残ります。\n葉の下の個体は数えられません。\n同じ個体の成長率を表すグラフではありません。", wraplength=280).pack(anchor="w", pady=6)
 
     def start_improvement(self):
@@ -421,6 +424,14 @@ class App:
         scale = min(label.winfo_width()/w,label.winfo_height()/h,1.)
         size = (max(1,int(scale*w)),max(1,int(scale*h)))
         preview = cv2.resize(frame,size,interpolation=cv2.INTER_LINEAR)
+        if (self.ai_mode == 'live' and not self.ai_failed and self.tracker.space
+                and self.tracker.space[0] == frame.shape[:2]):
+            for key, point in self.tracker.locations.items():
+                x, y = np.rint(point * scale).astype(int)
+                color = (190,190,190) if self.tracker.tracks[key].misses else (255,245,70)
+                for ink, thickness in [((0,0,0),3),(color,1)]:
+                    cv2.putText(preview, str(key), (int(x),int(y)), cv2.FONT_HERSHEY_SIMPLEX,
+                                .45, ink, thickness, cv2.LINE_AA)
         self.live_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(preview,cv2.COLOR_BGR2RGB)))
         label.configure(image=self.live_photo,text="")
 
@@ -435,6 +446,7 @@ class App:
 
     def reset_source(self, name):
         self.stop_capture()
+        self.tracker = LiveTracker()
         self.source = name
         self.frame = None
         self.position = None
@@ -493,6 +505,7 @@ class App:
         else:
             self.reset_source(name)
             self.capture = Capture(name)
+            self.camera_panel.add(self.camera_tab, text="ライブ")
 
     def open_camera(self):
         try:
@@ -893,8 +906,7 @@ class App:
         self.mode, self.points = "auto", []
         if self.capture:
             if self.paused:
-                if self.capture.camera:
-                    self.camera_preview(message="一時停止中")
+                self.camera_preview(message="一時停止中")
                 self.capture.pause.set()
             else:
                 self.capture.pause.clear()
@@ -958,6 +970,7 @@ class App:
         self.request_ai(self.frame, self.position)
 
     def stop_ai(self):
+        self.tracker = LiveTracker()
         if hasattr(self,'ai_engine_choice'):
             self.ai_engine_choice.set('色と形（試験）')
         self.ai_mode, self.ai_failed, self.ai_pending = "off", False, False
@@ -978,6 +991,10 @@ class App:
                     (self.series, self.ai_generation), backend=self.selected_ai_engine(),
                     adaptive_tiles=getattr(self, 'adaptive_tiles', False),
                     live_camera=self.ai_mode == 'live' and getattr(self.capture,'camera',False))
+        if job.backend == "instance" and self.ai_mode == "live" and self.capture is not None:
+            # Only freshly captured frames have current motion coordinates.
+            if frame is not self.frame:
+                job.motion = self.tracker.advance(frame)
         if self.ai_worker.submit(job):
             self.ai_pending = False
             timing = "蚕を個別に検出・体長を計算しています。初回はモデルを準備します。" if job.backend == 'instance' else ("自作モデルで解析中です。" if job.backend.startswith("scratch") else ("詳細探索中です。CPUでは数分かかる場合があります。" if self.settings.ai_search == "fine" else "AI解析中です。CPUでは数十秒かかる場合があります。"))
@@ -1017,6 +1034,10 @@ class App:
                                  if result.get(key) is not None} if job.backend.startswith('scratch') or job.backend == 'instance' else {})
         if job.backend == 'instance':
             self.last_model_info.update(result.get('measurement_info',{}))
+            if self.capture is not None and self.ai_mode == 'live':
+                self.last_model_info['tracking'] = self.tracker.update(
+                    job.frame, result['candidates'], self.last_model_info.get('effective_roi') or job.roi,
+                    job.position, job.motion)
             self.last_model_info['instances'] = [{'id':c.instance_id,'counted':c.counted,'confidence':c.confidence,'count_reason':c.count_reason,'length_px':c.length_px,'reason':c.reason,'visible_length_px':c.visible_length_px,'visible_note':c.visible_note,'contour_source_xy':c.contour.reshape(-1,2).tolist(),
                 **({'review_piece_xy':c.review_piece.reshape(-1,2).tolist()}
                    if getattr(c,'review_piece',None) is not None else {}),
@@ -1030,6 +1051,11 @@ class App:
         prefix = f"{name}（{result['device']}・{result['seconds']:.1f}秒）\n"
         if job.backend == 'instance':
             mode = '縮小画像の再探索' if job.adaptive_tiles else '自動計測・推定'
+            tracking = self.last_model_info.get('tracking')
+            if tracking is not None:
+                mode = "個体追跡中"
+                if tracking['waiting']:
+                    mode += f"・再検出待ち {tracking['waiting']}件"
             prefix = f"{mode}（{result['device']}・{result['seconds']:.1f}秒）\n"
             if getattr(job,"live_camera",False) and getattr(self,"waiting_first_result",False):
                 self.waiting_first_result = False
@@ -1059,6 +1085,7 @@ class App:
         return "scratch" if choice is not None and choice.get().startswith("自作") else "mobile_sam"
 
     def change_ai_engine(self, _event=None):
+        self.tracker = LiveTracker()
         self.ai_mode, self.ai_failed, self.ai_pending = "off", False, False
         self.paused = True
         if self.capture:
@@ -1213,7 +1240,7 @@ class App:
             self.result.set(prefix + f"頭数推定 {counts['estimated_count']} 頭（画面内）\n頭数の要確認 {counts['uncertain_regions']} 候補\n全長推定 {counts['measured_count']} 匹分\n全長保留 {counts['unmeasured_count']} 頭（可視部 {partials} 頭）\n全長平均 {mean}\n最小〜最大 {span}\n{size_scale}")
             self.items.delete(0,'end')
             reasons={'low_confidence':'検出の確信度不足','edge':'画面端','fragmented':'輪郭の欠け','branch':'輪郭の分岐','loop':'輪郭の重なり','overlap':'個体の重なり','overlap_at_end':'頭尾の重なり','shape':'形状確認','short':'小さすぎる','outside_mask':'中心線の確認','rechecked_body':'拡大再確認・頭尾は未確認','dark_body_recheck':'明暗反転で再確認・頭尾は未確認','local_contrast_recheck':'周囲との明暗差で再確認・頭尾は未確認','edge_texture_recheck':'画面端で再確認・全身が見えません','rotated_contour_recheck':'重なった輪郭を再確認・頭尾は未確認','rotated_body_recheck':'画像の向きを変えて再確認・頭尾は未確認','reflected_contour_recheck':'反転と拡大で輪郭を再確認・頭尾は未確認','group_texture_recheck':'複数の個体を回転して再確認・頭尾は未確認','dense_group_recheck':'密集した蚕を回転と縮小で再確認・頭尾は未確認','large_body_recheck':'縮小と回転で再確認・頭尾は未確認','possible_coin_rim':'硬貨の縁の可能性','possible_flat_background':'画面端の背景の可能性'}
-            for c in self.candidates:
+            for c in sorted(self.candidates, key=lambda item: item.instance_id or 0):
                 if not c.counted:continue
                 label=f'{c.instance_id:02d}' if c.instance_id is not None else '—'
                 dimensions=dimension_text(c,self.ppmm)
@@ -1382,29 +1409,33 @@ class App:
                     self.ai_generation += 1
                     self.write_obs("蚕CHANNEL | 映像停止 | 現在の測定値なし")
                     self.tell(self.capture.terminal)
-                    if self.capture.camera:
-                        self.camera_preview(message="映像停止")
+                    self.camera_preview(message="映像停止")
             else:
                 if not self.paused and not self.ended:
                     self.latest_acquired = acquired
-                    if self.capture.camera:
-                        self.camera_preview(frame)
-                    if self.frame is None or time.monotonic() - self.last_analysis >= .5:
+                    due = self.frame is None or time.monotonic() - self.last_analysis >= .5
+                    if due:
                         if self.frame is not None and frame.shape[:2] != self.frame.shape[:2]:
                             self.ppmm, self.calibration_points, self.roi = None, [], None
                             self.calibration_coin = None
                             self.coin_reference = None
                             self.frame, self.candidates, self.mask = None, [], None
+                            self.tracker = LiveTracker()
                             self.new_series()
                             self.tell("映像解像度が変わったため、基準と範囲を解除しました。")
                         self.last_analysis = time.monotonic()
                         if self.ai_mode == "live":
                             if not self.ai_worker or not self.ai_worker.busy:
                                 self.request_ai(frame, position)
+                            elif not self.ai_failed:
+                                self.tracker.advance(frame)
                         else:
                             self.frame, self.position = frame, position
                             self.refresh_coin_scale()
                             self.process()
+                    elif self.ai_mode == "live" and not self.ai_failed:
+                        self.tracker.advance(frame)
+                    self.camera_preview(frame)
             if self.capture.camera and not self.paused and not self.ended:
                 # Drivers sometimes block without reporting an error. Never retain a live value forever.
                 if self.latest_acquired is not None and time.monotonic() - self.latest_acquired > 5:

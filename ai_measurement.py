@@ -235,6 +235,7 @@ class AIJob:
     backend: str = "mobile_sam"
     adaptive_tiles: bool = False
     live_camera: bool = False
+    motion: dict | None = None
 
 
 class AIWorker:
@@ -358,3 +359,179 @@ class AIWorker:
 
     def close(self):
         self.stopped.set()
+
+@dataclass
+class _Track:
+    center: np.ndarray
+    velocity: np.ndarray
+    span: float
+    area: float
+    length: float | None
+    angle: float
+    misses: int = 0
+
+
+class LiveTracker:
+    """Session-local IDs. Flow predicts locations only; only the detector counts."""
+    MAX_MISSES = 5
+
+    def __init__(self):
+        self.tracks = {}
+        self.next_id = 1
+        self.space = self.position = None
+        self.gray = None
+        self.landmarks = {}
+        self.locations = {}
+
+    def _seed(self, frame, bodies):
+        # One small gray image and at most 10 interior points per visible body.
+        h, w = frame.shape[:2]
+        self.scale = min(1., 768 / max(h, w))
+        self.gray = self._gray(frame)
+        self.landmarks = {}
+        self.locations = {}
+        for body in bodies:
+            key = body.instance_id
+            outline = np.rint(body.contour.reshape(-1, 2) * self.scale).astype(np.int32)
+            x, y, width, height = cv2.boundingRect(outline)
+            if min(width, height) < 3 or x < 0 or y < 0:
+                continue
+            patch = self.gray[y:y+height, x:x+width]
+            if not patch.size:
+                continue
+            mask = cv2.fillPoly(np.zeros_like(patch), [outline - (x, y)], 255)
+            points = cv2.goodFeaturesToTrack(patch, 10, .015, 3, mask=mask)
+            if points is not None and len(points) >= 3:
+                self.landmarks[key] = points.reshape(-1, 2) + np.float32([x, y])
+                self.locations[key] = self.tracks[key].center.copy()
+
+    def _gray(self, frame):
+        if self.scale < 1:
+            h, w = frame.shape[:2]
+            frame = cv2.resize(frame, (max(1, round(w*self.scale)), max(1, round(h*self.scale))))
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    def advance(self, frame):
+        """Bridge slow AI calls with forward/backward checked optical flow."""
+        if not self.landmarks or frame.shape[:2] != self.space[0]:
+            return {}
+        new = self._gray(frame)
+        if np.array_equal(self.gray, new):
+            return {key: (center, self.landmarks[key]) for key, center in self.locations.items()}
+        points = np.concatenate(list(self.landmarks.values()))
+        options = dict(winSize=(15, 15), maxLevel=2)
+        moved, ok, err = cv2.calcOpticalFlowPyrLK(self.gray, new, points, None, **options)
+        back, reverse, _ = cv2.calcOpticalFlowPyrLK(new, self.gray, moved, None, **options)
+        valid = (ok.ravel() > 0) & (reverse.ravel() > 0) & (err.ravel() < 15)
+        valid &= np.linalg.norm(back - points, axis=1) < 1.25
+        valid &= ((moved >= 0) & (moved < new.shape[::-1])).all(axis=1)
+        start = 0
+        landmarks, locations = {}, {}
+        for key, group in self.landmarks.items():
+            sl = slice(start, start + len(group))
+            start += len(group)
+            keep = valid[sl]
+            if keep.sum() < max(3, .5 * len(group)):
+                continue
+            offsets = moved[sl] - group
+            delta = np.median(offsets[keep], axis=0)
+            keep &= np.linalg.norm(offsets - delta, axis=1) < 2.5
+            if keep.sum() < max(3, .5 * len(group)):
+                continue
+            center = self.locations[key] + delta / self.scale
+            if np.linalg.norm(center - self.tracks[key].center) > self.tracks[key].span:
+                continue
+            landmarks[key] = moved[sl][keep]
+            locations[key] = center
+        self.gray, self.landmarks, self.locations = new, landmarks, locations
+        # A submitted AI job keeps this snapshot, even as later frames arrive.
+        return {key: (center, landmarks[key]) for key, center in locations.items()}
+
+    @staticmethod
+    def _observe(body):
+        center, sides, angle = cv2.minAreaRect(body.contour.astype(np.float32))
+        if sides[0] < sides[1]:
+            angle += 90
+        return _Track(np.asarray(center), np.zeros(2), max(8., *sides),
+                      max(1., cv2.contourArea(body.contour)), body.length_px, np.deg2rad(angle))
+
+    def _match(self, observations, predicted):
+        if not self.tracks or not observations:
+            return {}
+        from scipy.optimize import linear_sum_assignment
+        keys = list(self.tracks)
+        # Dummy columns allow any track to stay unmatched during occlusion.
+        n = len(observations)
+        costs = np.ones((len(keys), n + len(keys)))
+        centers = np.array([o.center for o in observations])
+        spans = np.array([o.span for o in observations])
+        areas = np.array([o.area for o in observations])
+        lengths = np.array([o.length or 0 for o in observations])
+        angles = np.array([o.angle for o in observations])
+        for row, key in enumerate(keys):
+            t = self.tracks[key]
+            expected = predicted.get(key, t.center + t.velocity * min(2, t.misses+1))
+            distance = np.linalg.norm(centers - expected, axis=1) / t.span
+            drift = np.linalg.norm(centers - t.center, axis=1) / t.span
+            size = np.abs(np.log(spans / t.span))
+            area = np.abs(np.log(areas / t.area))
+            # A visible segment is never a new whole-body reference.
+            length = np.zeros(n)
+            if t.length:
+                length = np.abs(np.log(np.where(lengths > 0, lengths, t.length) / t.length))
+            # Both ends of a contour can swap without the body turning.
+            direction = np.abs(np.sin(angles - t.angle))
+            score = (1.25*distance + .15*drift + .25*size + .16*area
+                     + 1.5*length + .12*direction + .045*t.misses)
+            invalid = (length > .4) | (area > 1.15) | (size > .85)
+            costs[row, :n] = np.where(invalid, 2., score)
+        rows, cols = linear_sum_assignment(costs)
+        return {int(j): keys[i] for i, j in zip(rows, cols) if j < n and costs[i, j] < 1}
+
+    def update(self, frame, candidates, roi=None, position=None, predicted=None):
+        space = (frame.shape[:2], tuple(roi) if roi is not None else None)
+        if space != self.space or (position is not None and self.position is not None
+                                   and position < self.position):
+            self.tracks.clear()
+            predicted = {}
+        self.space, self.position = space, position
+        bodies = [c for c in candidates if c.counted]
+        observations = [self._observe(c) for c in bodies]
+        motion = predicted or {}
+        assigned = self._match(observations, {k: p[0] for k, p in motion.items()})
+        recovered = 0
+        active = {}
+        for i, (body, obs) in enumerate(zip(bodies, observations)):
+            key = assigned.get(i)
+            if key is None:
+                key = self.next_id
+                self.next_id += 1
+            else:
+                t = self.tracks[key]
+                recovered += int(t.misses > 0)
+                obs.velocity = .9*(obs.center-t.center)/(1+t.misses) + .1*t.velocity
+                obs.span = .8*t.span + .2*obs.span
+                obs.area = .8*t.area + .2*obs.area
+                if t.length:
+                    obs.length = .9*t.length + .1*obs.length if obs.length else t.length
+            body.instance_id = key
+            active[key] = obs
+        for key, t in self.tracks.items():
+            if key not in active and t.misses < self.MAX_MISSES:
+                t.misses += 1
+                active[key] = t
+        self.tracks = active
+        self._seed(frame, bodies)
+        # A missed body may still have coherent motion. Show its position
+        # briefly in the live pane only, never create a measurement or count.
+        for key, (center, points) in motion.items():
+            t = active.get(key)
+            if t is None or not 1 <= t.misses <= 2:
+                continue
+            if any(cv2.pointPolygonTest(c.contour.astype(np.float32), tuple(center), True)
+                   >= -.12*t.span for c in bodies):
+                continue
+            self.locations[key] = center
+            self.landmarks[key] = points
+        return dict(continued=len(assigned), recovered=recovered, waiting=len(active)-len(bodies))
+
